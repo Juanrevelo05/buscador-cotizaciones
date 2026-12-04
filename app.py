@@ -1,7 +1,9 @@
 import streamlit as st
 import streamlit.components.v1 as components
 import imaplib
+import smtplib
 import email
+from email.message import EmailMessage
 from email.header import decode_header
 from email.utils import parsedate_to_datetime, parseaddr
 from bs4 import BeautifulSoup, NavigableString
@@ -16,9 +18,9 @@ import html
 import base64
 import os
 
-# 1. CONFIGURACIÓN INICIAL
+# 1. CONFIGURACIÓN GENERAL
 st.set_page_config(
-    page_title="Buscador de Cotizaciones",
+    page_title="Buscador Global Parts SAS",
     page_icon="📩",
     layout="wide"
 )
@@ -31,6 +33,12 @@ PALETA_CORREOS = [
     "#db2777", "#0891b2", "#4f46e5", "#b45309"
 ]
 
+VIP_POR_DEFECTO = (
+    "sales1@agconparts.com\n"
+    "sales2@agconparts.com\n"
+    "sales4@agconparts.com"
+)
+
 for clave_sesion, valor_def in [
     ("usuario_actual", None),
     ("resultados", []),
@@ -42,7 +50,7 @@ for clave_sesion, valor_def in [
         st.session_state[clave_sesion] = valor_def
 
 # =========================================================
-# 2. LECTURA SEGURA DE SECRETS Y BASE DE DATOS (USUARIOS/LOGS)
+# 2. BASE DE DATOS Y CONTROL DE USUARIOS / AUDITORÍA
 # =========================================================
 
 def leer_secreto(clave, por_defecto=None):
@@ -56,6 +64,19 @@ def hash_clave(clave):
 
 def hora_actual_texto():
     return datetime.now(ZONA_COLOMBIA).strftime("%d/%m/%Y %I:%M:%S %p")
+
+def obtener_config_global(clave, por_defecto=""):
+    with sqlite3.connect(DB_PATH, timeout=15) as conn:
+        fila = conn.execute("SELECT valor FROM config_global WHERE clave = ?", (clave,)).fetchone()
+        return fila[0] if fila else por_defecto
+
+def guardar_config_global(clave, valor):
+    with sqlite3.connect(DB_PATH, timeout=15) as conn:
+        conn.execute(
+            "INSERT INTO config_global (clave, valor) VALUES (?, ?) ON CONFLICT(clave) DO UPDATE SET valor = excluded.valor",
+            (clave, valor)
+        )
+        conn.commit()
 
 def init_db():
     with sqlite3.connect(DB_PATH, timeout=15) as conn:
@@ -91,61 +112,82 @@ def init_db():
             )
         """)
         c.execute("""
+            CREATE TABLE IF NOT EXISTS historial_envios (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                fecha_hora TEXT,
+                username TEXT,
+                nombre TEXT,
+                cuenta_origen TEXT,
+                destinatario TEXT,
+                asunto TEXT
+            )
+        """)
+        c.execute("""
             CREATE TABLE IF NOT EXISTS config_global (
                 clave TEXT PRIMARY KEY,
                 valor TEXT
             )
         """)
 
-        admin_usr = str(leer_secreto("ADMIN_USER", "admin")).strip().lower()
-        admin_pwd = str(leer_secreto("ADMIN_PASS", "admin123")).strip()
-        admin_nom = str(leer_secreto("ADMIN_NOMBRE", "Administrador Principal")).strip()
+        # Cargar usuarios iniciales de Global Parts SAS una sola vez para permitir edición libre en Admin
+        ya_migrado = c.execute("SELECT valor FROM config_global WHERE clave = 'instalacion_globalparts_v2'").fetchone()
 
-        c.execute("SELECT username FROM usuarios WHERE username = ?", (admin_usr,))
-        if c.fetchone():
-            c.execute(
-                "UPDATE usuarios SET password_hash = ?, rol = 'admin' WHERE username = ?",
-                (hash_clave(admin_pwd), admin_usr)
-            )
+        admin_usr = str(leer_secreto("ADMIN_USER", "juan")).strip().lower()
+        admin_pwd = str(leer_secreto("ADMIN_PASS", "Juan2005")).strip()
+        admin_nom = str(leer_secreto("ADMIN_NOMBRE", "Juan")).strip()
+
+        if not ya_migrado:
+            # Limpiar usuarios temporales de prueba anteriores
+            c.execute("DELETE FROM usuarios WHERE username IN ('admin', 'vendedor1')")
+            c.execute("DELETE FROM presencia WHERE username IN ('admin', 'vendedor1')")
+
+            # Crear Administrador (Juan)
+            c.execute("""
+                INSERT INTO usuarios (username, password_hash, nombre, rol)
+                VALUES (?, ?, ?, 'admin')
+                ON CONFLICT(username) DO UPDATE SET
+                    password_hash = excluded.password_hash,
+                    nombre = excluded.nombre,
+                    rol = 'admin'
+            """, (admin_usr, hash_clave(admin_pwd), admin_nom))
+
+            # Empleados base (desde Secrets o preconfigurados)
+            empleados_base = {
+                "david": ("David", "Global48"),
+                "daniela": ("Daniela", "Global48"),
+                "luisa": ("Luisa", "Global48"),
+                "andres": ("Andres", "Global48"),
+                "camila": ("Camila", "Global48"),
+            }
+            empleados_secrets = leer_secreto("EMPLEADOS", None)
+            if empleados_secrets and hasattr(empleados_secrets, "items"):
+                for u_k, p_v in empleados_secrets.items():
+                    u_clean = str(u_k).strip().lower()
+                    empleados_base[u_clean] = (str(u_k).strip().capitalize(), str(p_v).strip())
+
+            for u_login, (u_nombre, u_clave) in empleados_base.items():
+                c.execute("""
+                    INSERT OR IGNORE INTO usuarios (username, password_hash, nombre, rol)
+                    VALUES (?, ?, ?, 'empleado')
+                """, (u_login, hash_clave(u_clave), u_nombre))
+
+            # Configurar proveedores frecuentes de Agconparts por defecto
+            vip_cfg = str(leer_secreto("CORREOS_VIP", VIP_POR_DEFECTO)).strip()
+            c.execute("""
+                INSERT INTO config_global (clave, valor) VALUES ('correos_vip', ?)
+                ON CONFLICT(clave) DO UPDATE SET valor = excluded.valor
+            """, (vip_cfg,))
+
+            c.execute("INSERT INTO config_global (clave, valor) VALUES ('instalacion_globalparts_v2', 'si')")
         else:
-            c.execute(
-                "INSERT INTO usuarios (username, password_hash, nombre, rol) VALUES (?, ?, ?, 'admin')",
-                (admin_usr, hash_clave(admin_pwd), admin_nom)
-            )
-
-        empleados_secrets = leer_secreto("EMPLEADOS", None)
-        if empleados_secrets and hasattr(empleados_secrets, "items"):
-            for usr_emp, pwd_emp in empleados_secrets.items():
-                u_limpio = str(usr_emp).strip().lower()
-                p_limpio = str(pwd_emp).strip()
-                c.execute("SELECT username FROM usuarios WHERE username = ?", (u_limpio,))
-                if c.fetchone():
-                    c.execute("UPDATE usuarios SET password_hash = ? WHERE username = ?", (hash_clave(p_limpio), u_limpio))
-                else:
-                    c.execute(
-                        "INSERT INTO usuarios (username, password_hash, nombre, rol) VALUES (?, ?, ?, 'empleado')",
-                        (u_limpio, hash_clave(p_limpio), u_limpio.capitalize())
-                    )
-        elif leer_secreto("ADMIN_USER", None) is None:
-            c.execute("SELECT username FROM usuarios WHERE username = 'vendedor1'")
-            if not c.fetchone():
+            # Asegurar que siempre exista al menos el administrador principal
+            existe_admin = c.execute("SELECT username FROM usuarios WHERE rol = 'admin'").fetchone()
+            if not existe_admin:
                 c.execute(
-                    "INSERT INTO usuarios (username, password_hash, nombre, rol) VALUES (?, ?, ?, 'empleado')",
-                    ("vendedor1", hash_clave("1234"), "Vendedor Ejemplo")
+                    "INSERT OR REPLACE INTO usuarios (username, password_hash, nombre, rol) VALUES (?, ?, ?, 'admin')",
+                    (admin_usr, hash_clave(admin_pwd), admin_nom)
                 )
-        conn.commit()
 
-def obtener_config_global(clave, por_defecto=""):
-    with sqlite3.connect(DB_PATH, timeout=15) as conn:
-        fila = conn.execute("SELECT valor FROM config_global WHERE clave = ?", (clave,)).fetchone()
-        return fila[0] if fila else por_defecto
-
-def guardar_config_global(clave, valor):
-    with sqlite3.connect(DB_PATH, timeout=15) as conn:
-        conn.execute(
-            "INSERT INTO config_global (clave, valor) VALUES (?, ?) ON CONFLICT(clave) DO UPDATE SET valor = excluded.valor",
-            (clave, valor)
-        )
         conn.commit()
 
 def registrar_actividad(username, nombre, accion=None):
@@ -173,6 +215,14 @@ def registrar_busqueda_db(username, nombre, referencia, cantidad):
         )
         conn.commit()
 
+def registrar_envio_db(username, nombre, cuenta_origen, destinatario, asunto):
+    with sqlite3.connect(DB_PATH, timeout=15) as conn:
+        conn.execute(
+            "INSERT INTO historial_envios (fecha_hora, username, nombre, cuenta_origen, destinatario, asunto) VALUES (?, ?, ?, ?, ?, ?)",
+            (hora_actual_texto(), username, nombre, cuenta_origen, destinatario, asunto)
+        )
+        conn.commit()
+
 def obtener_datos_usuario(username):
     with sqlite3.connect(DB_PATH, timeout=15) as conn:
         fila = conn.execute(
@@ -193,26 +243,118 @@ def obtener_datos_usuario(username):
 init_db()
 
 # =========================================================
-# 3. DETECCIÓN AUTOMÁTICA DE CORREOS Y LOGO (JPG / PNG)
+# 3. CUENTAS DE CORREO, ENVÍO SMTP Y LOGO DE EMPRESA
 # =========================================================
 
 def obtener_cuentas_configuradas():
     cuentas = []
     for idx in range(1, 25):
-        usr = leer_secreto(f"CORREO_{idx}_USER", "")
-        pwd = leer_secreto(f"CORREO_{idx}_PASS", "")
-        if usr and pwd:
-            nombre = leer_secreto(f"CORREO_{idx}_NOMBRE", f"Correo {idx}")
-            servidor = leer_secreto(f"CORREO_{idx}_IMAP", "imap.gmail.com")
-            color = leer_secreto(f"CORREO_{idx}_COLOR", PALETA_CORREOS[(idx - 1) % len(PALETA_CORREOS)])
+        usr = str(leer_secreto(f"CORREO_{idx}_USER", "")).strip().rstrip(".")
+        pwd = str(leer_secreto(f"CORREO_{idx}_PASS", "")).strip()
+        if usr and pwd and not pwd.startswith("PEGA_AQUI"):
+            nombre = str(leer_secreto(f"CORREO_{idx}_NOMBRE", f"C{idx}")).strip()
+            servidor = str(leer_secreto(f"CORREO_{idx}_IMAP", "imap.gmail.com")).strip()
+            smtp_srv = str(leer_secreto(f"CORREO_{idx}_SMTP", "")).strip()
+            color = str(leer_secreto(f"CORREO_{idx}_COLOR", PALETA_CORREOS[(idx - 1) % len(PALETA_CORREOS)])).strip()
             cuentas.append({
                 "nombre": nombre,
                 "servidor": servidor,
+                "smtp": smtp_srv,
                 "usuario": usr,
                 "clave": pwd,
                 "color": color
             })
     return cuentas
+
+def deducir_servidor_smtp(cuenta_cfg):
+    if cuenta_cfg.get("smtp"):
+        return cuenta_cfg["smtp"]
+    imap_h = cuenta_cfg["servidor"].lower()
+    if "gmail.com" in imap_h:
+        return "smtp.gmail.com"
+    if "office365.com" in imap_h or "outlook" in imap_h:
+        return "smtp.office365.com"
+    if "hostinger" in imap_h:
+        return "smtp.hostinger.com"
+    if "zoho" in imap_h:
+        return "smtp.zoho.com"
+    if imap_h.startswith("imap."):
+        return "smtp." + imap_h[5:]
+    return cuenta_cfg["servidor"]
+
+def enviar_correo_smtp(cuenta_cfg, destinatarios_str, asunto, mensaje_texto, archivos_adjuntos=None):
+    msg = EmailMessage()
+    msg["From"] = cuenta_cfg["usuario"]
+    lista_dest = [d.strip() for d in re.split(r"[,;]+", destinatarios_str) if d.strip()]
+    msg["To"] = ", ".join(lista_dest)
+    msg["Subject"] = asunto
+    msg.set_content(mensaje_texto)
+
+    if archivos_adjuntos:
+        for arch in archivos_adjuntos:
+            contenido = arch.getvalue()
+            mime_full = arch.type or "application/octet-stream"
+            partes_mime = mime_full.split("/", 1)
+            maintype = partes_mime[0]
+            subtype = partes_mime[1] if len(partes_mime) > 1 else "octet-stream"
+            msg.add_attachment(contenido, maintype=maintype, subtype=subtype, filename=arch.name)
+
+    host_smtp = deducir_servidor_smtp(cuenta_cfg)
+    errores = []
+
+    # Si es Office365 priorizar puerto 587 STARTTLS, en los demás probar 465 SSL y luego 587
+    orden_puertos = [587, 465] if "office365" in host_smtp.lower() else [465, 587]
+
+    for puerto in orden_puertos:
+        try:
+            if puerto == 465:
+                with smtplib.SMTP_SSL(host_smtp, 465, timeout=20) as server:
+                    server.login(cuenta_cfg["usuario"], cuenta_cfg["clave"])
+                    server.send_message(msg)
+                return True, "Correo enviado correctamente."
+            else:
+                with smtplib.SMTP(host_smtp, 587, timeout=20) as server:
+                    server.ehlo()
+                    server.starttls()
+                    server.ehlo()
+                    server.login(cuenta_cfg["usuario"], cuenta_cfg["clave"])
+                    server.send_message(msg)
+                return True, "Correo enviado correctamente."
+        except Exception as e:
+            errores.append(f"Puerto {puerto}: {e}")
+
+    return False, " | ".join(errores)
+
+def diagnosticar_cuenta_imap(nombre, servidor_actual, usuario, clave):
+    """Prueba la conexión de lectura y sugiere servidor si es dominio corporativo."""
+    if not usuario or not clave or clave.startswith("PEGA_AQUI"):
+        return False, "Falta escribir la contraseña real en Secrets."
+
+    try:
+        m = imaplib.IMAP4_SSL(servidor_actual, timeout=10)
+        m.login(usuario, clave)
+        m.logout()
+        return True, f"✅ Conectado perfecto con {servidor_actual}"
+    except Exception as err_inicial:
+        dominio = usuario.split("@")[-1].lower() if "@" in usuario else ""
+        candidatos = [
+            f"mail.{dominio}",
+            "imap.gmail.com",
+            "outlook.office365.com",
+            "imap.hostinger.com",
+            "imap.secureserver.net"
+        ]
+        for cand in candidatos:
+            if cand == servidor_actual:
+                continue
+            try:
+                m2 = imaplib.IMAP4_SSL(cand, timeout=8)
+                m2.login(usuario, clave)
+                m2.logout()
+                return True, f"💡 Conectó usando '{cand}'. Pon ese servidor en Secrets para {nombre}."
+            except Exception:
+                continue
+        return False, f"❌ No conectó ({servidor_actual}): Verifica la contraseña o clave de aplicación. Detalle: {err_inicial}"
 
 def mostrar_logo_empresa(ancho=250):
     logo_b64 = obtener_config_global("logo_empresa_b64", "")
@@ -248,10 +390,10 @@ def mostrar_logo_empresa(ancho=250):
             unsafe_allow_html=True
         )
     else:
-        st.markdown("<h1 style='text-align:center; margin-bottom:6px;'>📩 Buscador de Cotizaciones</h1>", unsafe_allow_html=True)
+        st.markdown("<h1 style='text-align:center; margin-bottom:6px;'>📩 Buscador Global Parts</h1>", unsafe_allow_html=True)
 
 # =========================================================
-# 4. PANTALLA DE INICIO DE SESIÓN (SI NO HA ENTRADO)
+# 4. PANTALLA DE INICIO DE SESIÓN
 # =========================================================
 
 if st.session_state["usuario_actual"] is None:
@@ -264,10 +406,10 @@ if st.session_state["usuario_actual"] is None:
 
     st.write("")
     st.write("")
-    col_i, col_centro, col_d = st.columns([1.2, 1.6, 1.2])
+    col_i, col_centro, col_d = st.columns([1.2, 1.5, 1.2])
     with col_centro:
-        mostrar_logo_empresa(230)
-        st.markdown("<h3 style='text-align:center;'>🔐 Acceso al Sistema</h3>", unsafe_allow_html=True)
+        mostrar_logo_empresa(240)
+        st.markdown("<h3 style='text-align:center;'>🔐 Iniciar Sesión</h3>", unsafe_allow_html=True)
 
         with st.form("form_login"):
             usr_in = st.text_input("Usuario").strip().lower()
@@ -277,7 +419,7 @@ if st.session_state["usuario_actual"] is None:
             if entrar:
                 with sqlite3.connect(DB_PATH, timeout=15) as conn:
                     fila = conn.execute(
-                        "SELECT username, password_hash, nombre FROM usuarios WHERE username = ?",
+                        "SELECT username, password_hash, nombre FROM usuarios WHERE lower(username) = ?",
                         (usr_in,)
                     ).fetchone()
                 if fila and fila[1] == hash_clave(pwd_in):
@@ -286,18 +428,10 @@ if st.session_state["usuario_actual"] is None:
                     st.rerun()
                 else:
                     st.error("❌ Usuario o contraseña incorrectos.")
-
-        if leer_secreto("ADMIN_USER", None) is None:
-            st.info(
-                "🧪 **Modo Inicial de Prueba:**\n"
-                "- **Tu cuenta Administrador:** usuario `admin` | clave `admin123`\n"
-                "- **Cuenta Empleado de prueba:** usuario `vendedor1` | clave `1234`\n"
-                "*(Este aviso desaparece automáticamente cuando pongas tu clave real en Secrets)*."
-            )
     st.stop()
 
 # =========================================================
-# 5. CARGAR PERFIL DEL USUARIO CONECTADO Y SU FONDO PROPIO
+# 5. CARGAR PERFIL DEL USUARIO Y ESTILOS PERSONALIZADOS
 # =========================================================
 
 datos_usr = obtener_datos_usuario(st.session_state["usuario_actual"])
@@ -357,7 +491,7 @@ h1, h2, h3 {{ color: {color_texto_principal} !important; }}
 }}
 .badge-cuenta {{
     display: inline-block;
-    padding: 3px 10px;
+    padding: 3px 11px;
     border-radius: 999px;
     color: #ffffff;
     font-size: 12px;
@@ -423,18 +557,78 @@ h1, h2, h3 {{ color: {color_texto_principal} !important; }}
     font-size: 19px;
     margin-right: 14px;
 }}
-.panel-blanco {{
-    background: rgba(255,255,255,0.97);
-    color: #0f172a;
-    padding: 20px;
-    border-radius: 14px;
-    box-shadow: 0 6px 20px rgba(0,0,0,0.18);
-}}
 </style>
 """, unsafe_allow_html=True)
 
 # =========================================================
-# 6. FUNCIONES DE PROCESAMIENTO DE CORREO Y LECTOR INTEGRADO
+# 6. VENTANA PARA REDACTAR O RESPONDER CORREOS DESDE LA APP
+# =========================================================
+
+cuentas_reales = obtener_cuentas_configuradas()
+vip_guardados = obtener_config_global("correos_vip", leer_secreto("CORREOS_VIP", VIP_POR_DEFECTO))
+lista_vip = [c.strip().lower() for c in vip_guardados.splitlines() if c.strip()]
+
+@st.dialog("✉️ Enviar Correo Electrónico", width="large")
+def abrir_ventana_redactar(destinatario_inicial="", asunto_inicial="", cuerpo_inicial="", cuenta_sugerida=""):
+    if not cuentas_reales:
+        st.warning("⚠️ Aún estás en Modo Prueba. Cuando pegues las claves reales de V1, V2 y VA en Secrets podrás enviar correos reales desde aquí.")
+        opciones_origen = [
+            "V1 · Ventas@gpesas.com (Modo Prueba)",
+            "V2 · ventas3@gpesas.com (Modo Prueba)",
+            "VA · ventasglobalpartssas@gmail.com (Modo Prueba)"
+        ]
+        idx_origen = 0
+    else:
+        opciones_origen = [f"{c['nombre']} · {c['usuario']}" for c in cuentas_reales]
+        idx_origen = 0
+        if cuenta_sugerida:
+            for i, c in enumerate(cuentas_reales):
+                if c["usuario"].lower() == cuenta_sugerida.lower() or c["nombre"].lower() == cuenta_sugerida.lower():
+                    idx_origen = i
+                    break
+
+    cuenta_elegida_txt = st.selectbox("📤 Enviar desde la cuenta:", opciones_origen, index=idx_origen)
+
+    if not destinatario_inicial and lista_vip:
+        prov_rapido = st.selectbox(
+            "⚡ Autocompletar proveedor frecuente (opcional):",
+            ["-- Escribir correo manualmente --"] + lista_vip
+        )
+        if prov_rapido != "-- Escribir correo manualmente --":
+            destinatario_inicial = prov_rapido
+
+    with st.form("form_enviar_correo"):
+        para_in = st.text_input("Para (puedes separar varios correos con coma):", value=destinatario_inicial)
+        asunto_in = st.text_input("Asunto:", value=asunto_inicial)
+        mensaje_in = st.text_area("Mensaje:", value=cuerpo_inicial, height=190)
+        adjuntos_in = st.file_uploader("📎 Adjuntar archivos (opcional):", accept_multiple_files=True)
+        enviar_btn = st.form_submit_button("📨 Enviar Correo Ahora", use_container_width=True)
+
+        if enviar_btn:
+            if not para_in.strip() or not asunto_in.strip():
+                st.error("Escribe al menos el destinatario y el asunto.")
+            elif not cuentas_reales:
+                st.success("✅ Simulación exitosa (conecta tus claves en Secrets para envíos en vivo).")
+            else:
+                idx_sel = opciones_origen.index(cuenta_elegida_txt)
+                cfg_origen = cuentas_reales[idx_sel]
+                with st.spinner(f"Enviando correo desde {cfg_origen['usuario']}..."):
+                    ok, detalle = enviar_correo_smtp(cfg_origen, para_in.strip(), asunto_in.strip(), mensaje_in, adjuntos_in)
+                if ok:
+                    registrar_envio_db(
+                        datos_usr["username"],
+                        datos_usr["nombre"],
+                        f"{cfg_origen['nombre']} ({cfg_origen['usuario']})",
+                        para_in.strip(),
+                        asunto_in.strip()
+                    )
+                    registrar_actividad(datos_usr["username"], datos_usr["nombre"], f"Envió correo a {para_in.strip()}")
+                    st.success(f"✅ Correo enviado desde {cfg_origen['nombre']} ({cfg_origen['usuario']}).")
+                else:
+                    st.error(f"❌ No se pudo enviar el correo: {detalle}")
+
+# =========================================================
+# 7. PROCESAMIENTO DE CORREOS ENTRANTES Y LECTOR HTML
 # =========================================================
 
 def decodificar_texto(texto):
@@ -519,7 +713,7 @@ def extraer_precio_cercano(texto_limpio, referencia):
         return "Ver en correo", "Sin vista previa"
 
     patron_precio = re.compile(
-        r"(?:(?:USD|US\$|COP|\$)\s*\d[\d.,]*(?:\s*(?:\+\s*IVA|IVA\s*incluido|COP|USD|c/u))?|\d{1,3}(?:[.,]\d{3})+(?:[.,]\d{2})?\s*(?:pesos|COP|USD|\+\s*IVA))",
+        r"(?:(?:USD|US\$|COP|\$|EUR|€)\s*\d[\d.,]*(?:\s*(?:\+\s*IVA|IVA\s*incluido|COP|USD|EA|c/u))?|\d{1,3}(?:[.,]\d{3})+(?:[.,]\d{2})?\s*(?:pesos|COP|USD|\+\s*IVA))",
         re.IGNORECASE
     )
 
@@ -597,7 +791,7 @@ def preparar_lector_html(cuerpo_html, cuerpo_txt, referencia):
 def buscar_en_cuenta_imap(cuenta_cfg, termino, limite=25):
     encontrados = []
     try:
-        mail = imaplib.IMAP4_SSL(cuenta_cfg["servidor"])
+        mail = imaplib.IMAP4_SSL(cuenta_cfg["servidor"], timeout=20)
         mail.login(cuenta_cfg["usuario"], cuenta_cfg["clave"])
         mail.select("INBOX", readonly=True)
 
@@ -658,62 +852,61 @@ def buscar_en_cuenta_imap(cuenta_cfg, termino, limite=25):
 def obtener_datos_prueba(termino):
     ejemplos = [
         {
-            "cuenta": "Correo Principal",
+            "cuenta": "V1",
             "color_cuenta": "#2563eb",
-            "correo_destino": "cotizaciones1@tuempresa.com",
-            "remitente": "Repuestos Agrícolas del Valle <ventas@agricolasvalle.com>",
-            "asunto": "RE: Cotización formal repuestos maquinaria #1084",
+            "correo_destino": "Ventas@gpesas.com",
+            "remitente": "Agconparts Sales 1 <sales1@agconparts.com>",
+            "asunto": "Quote #4892 - Parts Inquiry Global Parts SAS",
             "fecha": "04/12/2026 09:15 AM",
             "timestamp": 1796393700,
             "cuerpo_html": """
-                <p>Buen día estimado cliente,</p>
-                <p>Enviamos disponibilidad y precios actualizados para entrega inmediata:</p>
+                <p>Hello Global Parts team,</p>
+                <p>Please find below our best pricing and availability:</p>
                 <table>
-                    <tr><th>Referencia</th><th>Descripción</th><th>Disponibilidad</th><th>Valor Unitario</th></tr>
-                    <tr><td><strong>RE504836</strong></td><td>Filtro de Aceite Original</td><td>Inmediata (12 uds)</td><td><strong>$ 185.000 + IVA</strong></td></tr>
-                    <tr><td><strong>AT367840</strong></td><td>Bomba Hidráulica Principal</td><td>Inmediata (2 uds)</td><td><strong>$ 2.450.000 + IVA</strong></td></tr>
-                    <tr><td><strong>DZ101880</strong></td><td>Empaque de Culata</td><td>3 días hábiles</td><td><strong>$ 320.000 + IVA</strong></td></tr>
+                    <tr><th>Part Number</th><th>Description</th><th>Lead Time</th><th>Unit Price</th></tr>
+                    <tr><td><strong>RE504836</strong></td><td>Oil Filter Element</td><td>In Stock</td><td><strong>USD 28.50</strong></td></tr>
+                    <tr><td><strong>AT367840</strong></td><td>Hydraulic Pump</td><td>In Stock</td><td><strong>USD 540.00</strong></td></tr>
                 </table>
-                <p>Validez de la oferta: 10 días.<br>Cordialmente,<br><strong>Ventas - Agrícolas del Valle</strong></p>
+                <p>Best regards,<br><strong>Sales Team - Agconparts</strong></p>
             """,
             "cuerpo_txt": "",
             "adjuntos": [
                 {
-                    "nombre": "Cotizacion_1084.txt",
-                    "datos": "COTIZACION #1084\nRE504836 - $ 185.000 + IVA\nAT367840 - $ 2.450.000 + IVA".encode("utf-8"),
+                    "nombre": "Quote_4892.txt",
+                    "datos": "QUOTE #4892\nRE504836 - USD 28.50\nAT367840 - USD 540.00".encode("utf-8"),
                     "mime": "text/plain"
                 }
             ]
         },
         {
-            "cuenta": "Correo Bodega",
+            "cuenta": "V2",
             "color_cuenta": "#059669",
-            "correo_destino": "compras2@tuempresa.com",
-            "remitente": "Importadora Mayorista S.A. <cotizaciones@importadoramayorista.co>",
-            "asunto": "Respuesta solicitud precios referencias importadas",
+            "correo_destino": "ventas3@gpesas.com",
+            "remitente": "Agconparts Sales 2 <sales2@agconparts.com>",
+            "asunto": "RE: Solicitud cotización urgente",
             "fecha": "03/12/2026 04:40 PM",
             "timestamp": 1796334000,
             "cuerpo_html": """
-                <p>Cordial saludo,</p>
-                <p>Confirmamos precios especiales de distribuidor:</p>
+                <p>Buen día,</p>
+                <p>Enviamos oferta actualizada:</p>
                 <ul>
-                    <li>Referencia <strong>RE504836</strong> (Homologado Alemán): <strong>$ 142.500 + IVA</strong></li>
-                    <li>Referencia <strong>AT367840</strong> (Importación directa): <strong>$ 2.190.000 + IVA</strong></li>
+                    <li>Referencia <strong>RE504836</strong>: <strong>USD 26.90</strong> entrega inmediata</li>
+                    <li>Referencia <strong>AT367840</strong>: <strong>USD 515.00</strong> 3 días</li>
                 </ul>
             """,
             "cuerpo_txt": "",
             "adjuntos": []
         },
         {
-            "cuenta": "Correo Principal",
-            "color_cuenta": "#2563eb",
-            "correo_destino": "cotizaciones1@tuempresa.com",
-            "remitente": "Suministros del Norte <info@suministrosnorte.com>",
-            "asunto": "Cotización filtro solicitada",
+            "cuenta": "VA",
+            "color_cuenta": "#7c3aed",
+            "correo_destino": "ventasglobalpartssas@gmail.com",
+            "remitente": "Distribuidora Nacional <cotizaciones@distribuidora.co>",
+            "asunto": "Disponibilidad local referencia solicitada",
             "fecha": "01/12/2026 11:20 AM",
             "timestamp": 1796142000,
             "cuerpo_html": "",
-            "cuerpo_txt": "Hola buen día,\nTe confirmo disponibilidad de la referencia RE504836 para entrega hoy mismo en $ 198.000 IVA incluido.\nSaludos.",
+            "cuerpo_txt": "Cordial saludo,\nConfirmamos disponibilidad local para RE504836 en $ 145.000 + IVA unidad.\nQuedamos atentos.",
             "adjuntos": []
         }
     ]
@@ -730,88 +923,85 @@ def obtener_datos_prueba(termino):
     return resultados
 
 # =========================================================
-# 7. BARRA SUPERIOR DE USUARIO, MI FONDO Y BOTÓN DE ADMIN
+# 8. BARRA SUPERIOR DISCRETA CON RUEDITA DE AJUSTES (⚙️)
 # =========================================================
 
 es_admin = (datos_usr["rol"] == "admin")
 
-col_usr, col_espacio, col_acciones = st.columns([2, 2, 2.5])
+if es_admin:
+    col_izq_bar, col_espacio_bar, col_redactar, col_adm_btn, col_rueda = st.columns([2.2, 4.3, 1.2, 1.3, 0.55])
+else:
+    col_izq_bar, col_espacio_bar, col_redactar, col_rueda = st.columns([2.2, 5.6, 1.2, 0.55])
+    col_adm_btn = None
 
-with col_usr:
-    c_saludo, c_salir = st.columns([2, 1])
-    with c_saludo:
-        etiqueta_rol = "👑 Admin" if es_admin else "👤 Usuario"
-        st.markdown(
-            f"<div style='background:rgba(15,23,42,0.75); color:white; padding:8px 14px; border-radius:10px; font-size:14px;'>"
-            f"<strong>{etiqueta_rol}:</strong> {html.escape(datos_usr['nombre'])}</div>",
-            unsafe_allow_html=True
-        )
-    with c_salir:
-        if st.button("🚪 Salir", use_container_width=True):
+with col_izq_bar:
+    icono_u = "👑" if es_admin else "👤"
+    st.markdown(
+        f"<div style='display:inline-block; background:rgba(15,23,42,0.68); color:#f8fafc; "
+        f"padding:6px 13px; border-radius:999px; font-size:13px;'>"
+        f"{icono_u} <strong>{html.escape(datos_usr['nombre'])}</strong></div>",
+        unsafe_allow_html=True
+    )
+
+with col_redactar:
+    if st.button("✉️ Redactar", use_container_width=True):
+        abrir_ventana_redactar()
+
+if es_admin and col_adm_btn is not None:
+    with col_adm_btn:
+        etiqueta_adm = "⬅ Buscador" if st.session_state["vista_admin"] else "👑 Admin"
+        if st.button(etiqueta_adm, use_container_width=True):
+            st.session_state["vista_admin"] = not st.session_state["vista_admin"]
+            st.session_state["correo_abierto"] = None
+            st.rerun()
+
+with col_rueda:
+    with st.popover("⚙️", help="Ajustes de fondo y sesión"):
+        st.markdown(f"**{icono_u} {html.escape(datos_usr['nombre'])}**")
+        st.caption("Personaliza tu fondo (solo aplica a tu cuenta)")
+
+        opciones_f = [
+            "Oscuro Ejecutivo",
+            "Azul Correo Clásico",
+            "Verde Maquinaria",
+            "Claro Limpio",
+            "Paisaje Montañas",
+            "Foto Propia",
+            "Link Imagen"
+        ]
+        idx_actual = opciones_f.index(fondo_tipo) if fondo_tipo in opciones_f else 0
+        nuevo_tipo = st.selectbox("Fondo de pantalla:", opciones_f, index=idx_actual)
+        nueva_opacidad = st.slider("Contraste", 0.35, 0.92, float(opacidad_velo))
+
+        nuevo_valor = fondo_valor
+        if nuevo_tipo == "Foto Propia":
+            subida_f = st.file_uploader("Subir imagen (JPG/PNG)", type=["png", "jpg", "jpeg"])
+            if subida_f:
+                b64_f = base64.b64encode(subida_f.read()).decode()
+                nuevo_valor = f"data:{subida_f.type};base64,{b64_f}"
+        elif nuevo_tipo == "Link Imagen":
+            nuevo_valor = st.text_input("URL de imagen:", value=fondo_valor if fondo_tipo == "Link Imagen" else "")
+
+        if st.button("💾 Guardar fondo", use_container_width=True):
+            with sqlite3.connect(DB_PATH, timeout=15) as conn:
+                conn.execute(
+                    "UPDATE usuarios SET fondo_tipo = ?, fondo_valor = ?, opacidad = ? WHERE username = ?",
+                    (nuevo_tipo, nuevo_valor, nueva_opacidad, datos_usr["username"])
+                )
+                conn.commit()
+            st.rerun()
+
+        st.divider()
+        if st.button("🚪 Cerrar sesión", use_container_width=True):
             registrar_actividad(datos_usr["username"], datos_usr["nombre"], "Cerró sesión")
             st.session_state["usuario_actual"] = None
             st.session_state["vista_admin"] = False
             st.session_state["correo_abierto"] = None
             st.rerun()
 
-with col_acciones:
-    if es_admin:
-        c_fondo_btn, c_admin_btn = st.columns(2)
-    else:
-        c_fondo_btn = st.container()
-        c_admin_btn = None
-
-    with c_fondo_btn:
-        with st.popover("🎨 Mi Fondo Favorito", use_container_width=True):
-            st.markdown("#### 🖼️ Personalizar mi pantalla")
-            st.caption("Este fondo se guarda únicamente en tu usuario.")
-            opciones_f = [
-                "Oscuro Ejecutivo",
-                "Azul Correo Clásico",
-                "Verde Maquinaria",
-                "Claro Limpio",
-                "Paisaje Montañas",
-                "Foto Propia",
-                "Link Imagen"
-            ]
-            idx_actual = opciones_f.index(fondo_tipo) if fondo_tipo in opciones_f else 0
-            nuevo_tipo = st.selectbox("Estilo de fondo:", opciones_f, index=idx_actual)
-            nueva_opacidad = st.slider("Contraste de lectura", 0.35, 0.92, float(opacidad_velo))
-
-            nuevo_valor = fondo_valor
-            if nuevo_tipo == "Foto Propia":
-                subida_f = st.file_uploader("Sube tu imagen (JPG/PNG)", type=["png", "jpg", "jpeg"])
-                if subida_f:
-                    b64_f = base64.b64encode(subida_f.read()).decode()
-                    nuevo_valor = f"data:{subida_f.type};base64,{b64_f}"
-            elif nuevo_tipo == "Link Imagen":
-                nuevo_valor = st.text_input("Pega el link de la imagen:", value=fondo_valor if fondo_tipo == "Link Imagen" else "")
-
-            if st.button("💾 Guardar mi fondo", use_container_width=True):
-                with sqlite3.connect(DB_PATH, timeout=15) as conn:
-                    conn.execute(
-                        "UPDATE usuarios SET fondo_tipo = ?, fondo_valor = ?, opacidad = ? WHERE username = ?",
-                        (nuevo_tipo, nuevo_valor, nueva_opacidad, datos_usr["username"])
-                    )
-                    conn.commit()
-                st.rerun()
-
-    if es_admin and c_admin_btn is not None:
-        with c_admin_btn:
-            texto_btn_adm = "⬅ Ir al Buscador" if st.session_state["vista_admin"] else "👑 Panel Administrador"
-            if st.button(texto_btn_adm, use_container_width=True):
-                st.session_state["vista_admin"] = not st.session_state["vista_admin"]
-                st.session_state["correo_abierto"] = None
-                st.rerun()
-
 # =========================================================
-# 8. PANEL EXCLUSIVO DEL ADMINISTRADOR (MONITOREO Y CONTROL)
+# 9. PANEL EXCLUSIVO DEL ADMINISTRADOR (JUAN)
 # =========================================================
-
-cuentas_reales = obtener_cuentas_configuradas()
-vip_por_defecto = leer_secreto("CORREOS_VIP", "ventas@agricolasvalle.com\ncotizaciones@importadoramayorista.co")
-vip_guardados = obtener_config_global("correos_vip", vip_por_defecto)
-lista_vip = [c.strip().lower() for c in vip_guardados.splitlines() if c.strip()]
 
 modo_demo_guardado = obtener_config_global("modo_demo", "auto")
 if modo_demo_guardado == "auto":
@@ -820,21 +1010,22 @@ else:
     modo_demo = (modo_demo_guardado == "si")
 
 if es_admin and st.session_state["vista_admin"]:
-    st.markdown("## 👑 Panel de Control del Administrador")
+    st.markdown("## 👑 Panel Administrador — Global Parts SAS")
 
-    tab_vivo, tab_hist, tab_usrs, tab_cfg = st.tabs([
-        "🟢 Quién está en la página",
+    tab_vivo, tab_hist, tab_env, tab_usrs, tab_cfg = st.tabs([
+        "🟢 Quién está conectado",
         "📊 Historial de Búsquedas",
+        "📤 Correos Enviados",
         "👥 Usuarios y Claves",
-        "⚙️ Empresa y Correos"
+        "⚙️ Correos y Empresa"
     ])
 
     with tab_vivo:
-        c_tit_v, c_ref_v = st.columns([4, 1])
-        with c_tit_v:
-            st.markdown("#### Seguimiento de usuarios en tiempo real")
-        with c_ref_v:
-            if st.button("🔄 Actualizar ahora", use_container_width=True):
+        c_tv, c_bv = st.columns([4, 1])
+        with c_tv:
+            st.markdown("#### Actividad en tiempo real")
+        with c_bv:
+            if st.button("🔄 Actualizar", use_container_width=True):
                 st.rerun()
 
         ahora_ts = datetime.now(ZONA_COLOMBIA).timestamp()
@@ -844,65 +1035,61 @@ if es_admin and st.session_state["vista_admin"]:
             ).fetchall()
 
         tabla_presencia = []
-        conectados_ahora = 0
+        activos = 0
         for u_p, nom_p, latido, hora_str, acc in filas_p:
             minutos = int((ahora_ts - latido) / 60)
             if minutos < 10 and acc != "Cerró sesión":
                 estado_txt = "🟢 En línea ahora"
-                conectados_ahora += 1
+                activos += 1
             else:
                 estado_txt = f"⚪ Inactivo (hace {minutos} min)" if acc != "Cerró sesión" else "⚪ Sesión cerrada"
             tabla_presencia.append({
                 "Estado": estado_txt,
                 "Nombre": nom_p,
                 "Usuario": u_p,
-                "Última Actividad": acc,
-                "Hora Exacta": hora_str
+                "Última Acción": acc,
+                "Hora": hora_str
             })
 
-        st.metric("Personas activas en este momento", conectados_ahora)
+        st.metric("Usuarios conectados ahora", activos)
         st.dataframe(tabla_presencia, use_container_width=True, hide_index=True)
 
     with tab_hist:
-        st.markdown("#### Registro completo de búsquedas realizadas")
+        st.markdown("#### Historial de referencias buscadas")
         with sqlite3.connect(DB_PATH, timeout=15) as conn:
             filas_h = conn.execute(
                 "SELECT fecha_hora, nombre, username, referencia, resultados_encontrados FROM historial_busquedas ORDER BY id DESC LIMIT 500"
             ).fetchall()
 
-        usuarios_en_hist = ["Todos"] + sorted(list({f"{r[1]} ({r[2]})" for r in filas_h}))
-        filtro_emp = st.selectbox("Filtrar por trabajador:", usuarios_en_hist)
+        opciones_emp = ["Todos"] + sorted(list({f"{r[1]} ({r[2]})" for r in filas_h}))
+        filtro_emp = st.selectbox("Filtrar por usuario:", opciones_emp)
 
         datos_hist = []
         for fh, nom, usr, ref, cant in filas_h:
-            etiqueta_u = f"{nom} ({usr})"
-            if filtro_emp == "Todos" or filtro_emp == etiqueta_u:
+            if filtro_emp == "Todos" or filtro_emp == f"{nom} ({usr})":
                 datos_hist.append({
                     "Fecha y Hora": fh,
-                    "Trabajador": nom,
+                    "Nombre": nom,
                     "Usuario": usr,
                     "Referencia Buscada": ref,
-                    "Resultados Encontrados": cant
+                    "Resultados": cant
                 })
 
-        c_desc, c_borr = st.columns([2, 1])
-        with c_desc:
-            buffer_csv = io.StringIO()
-            escritor = csv.DictWriter(
-                buffer_csv,
-                fieldnames=["Fecha y Hora", "Trabajador", "Usuario", "Referencia Buscada", "Resultados Encontrados"]
-            )
-            escritor.writeheader()
-            escritor.writerows(datos_hist)
+        c_d1, c_d2 = st.columns([2, 1])
+        with c_d1:
+            buf = io.StringIO()
+            writer = csv.DictWriter(buf, fieldnames=["Fecha y Hora", "Nombre", "Usuario", "Referencia Buscada", "Resultados"])
+            writer.writeheader()
+            writer.writerows(datos_hist)
             st.download_button(
-                "📥 Descargar Historial para Excel (CSV)",
-                data=buffer_csv.getvalue().encode("utf-8-sig"),
-                file_name="historial_busquedas.csv",
+                "📥 Descargar para Excel (CSV)",
+                data=buf.getvalue().encode("utf-8-sig"),
+                file_name="busquedas_globalparts.csv",
                 mime="text/csv",
                 use_container_width=True
             )
-        with c_borr:
-            if st.button("🗑️ Limpiar historial", use_container_width=True):
+        with c_d2:
+            if st.button("🗑️ Limpiar historial de búsquedas", use_container_width=True):
                 with sqlite3.connect(DB_PATH, timeout=15) as conn:
                     conn.execute("DELETE FROM historial_busquedas")
                     conn.commit()
@@ -913,99 +1100,165 @@ if es_admin and st.session_state["vista_admin"]:
         else:
             st.info("Aún no se han registrado búsquedas.")
 
-    with tab_usrs:
-        c_crear, c_lista = st.columns([1.2, 1.8])
-        with c_crear:
-            st.markdown("#### ➕ Crear o actualizar usuario")
-            with st.form("crear_usuario_form"):
-                n_nombre = st.text_input("Nombre de la persona (ej: Carlos Pérez)").strip()
-                n_user = st.text_input("Usuario para iniciar sesión (ej: carlos)").strip().lower()
-                n_pass = st.text_input("Contraseña asignada").strip()
-                n_rol = st.selectbox("Permisos:", ["empleado", "admin"])
-                guardar_u = st.form_submit_button("Guardar Usuario", use_container_width=True)
+    with tab_env:
+        st.markdown("#### Registro de correos enviados desde la plataforma")
+        with sqlite3.connect(DB_PATH, timeout=15) as conn:
+            filas_e = conn.execute(
+                "SELECT fecha_hora, nombre, cuenta_origen, destinatario, asunto FROM historial_envios ORDER BY id DESC LIMIT 300"
+            ).fetchall()
+        if filas_e:
+            datos_env = [
+                {"Fecha y Hora": r[0], "Enviado por": r[1], "Desde Cuenta": r[2], "Para": r[3], "Asunto": r[4]}
+                for r in filas_e
+            ]
+            st.dataframe(datos_env, use_container_width=True, hide_index=True)
+        else:
+            st.info("Todavía no se han enviado correos desde el buscador.")
 
-                if guardar_u:
-                    if n_nombre and n_user and n_pass:
+    with tab_usrs:
+        with sqlite3.connect(DB_PATH, timeout=15) as conn:
+            lista_u = conn.execute("SELECT username, nombre, rol, fondo_tipo FROM usuarios ORDER BY rol, nombre").fetchall()
+
+        col_edit, col_nuevo = st.columns(2)
+
+        with col_edit:
+            st.markdown("#### ✏️ Modificar usuario existente (Cambiar nombre, usuario o clave)")
+            mapa_usuarios = {f"{nom} (usuario: {uid})": (uid, nom, rol) for uid, nom, rol, _ in lista_u}
+            seleccion_u = st.selectbox("Selecciona la persona a modificar:", list(mapa_usuarios.keys()))
+            uid_sel, nom_sel, rol_sel = mapa_usuarios[seleccion_u]
+
+            with st.form("form_editar_usuario"):
+                nuevo_nom_u = st.text_input("Nombre visible:", value=nom_sel).strip()
+                nuevo_login_u = st.text_input("Usuario para iniciar sesión:", value=uid_sel).strip().lower()
+                nueva_clave_u = st.text_input("Nueva contraseña (déjalo en blanco si no quieres cambiarla):", type="password").strip()
+                nuevo_rol_u = st.selectbox("Rol:", ["empleado", "admin"], index=0 if rol_sel == "empleado" else 1)
+                btn_guardar_edicion = st.form_submit_button("💾 Guardar Cambios de este Usuario", use_container_width=True)
+
+                if btn_guardar_edicion:
+                    if not nuevo_nom_u or not nuevo_login_u:
+                        st.warning("El nombre y el usuario no pueden quedar vacíos.")
+                    else:
                         with sqlite3.connect(DB_PATH, timeout=15) as conn:
-                            conn.execute("""
-                                INSERT INTO usuarios (username, password_hash, nombre, rol)
-                                VALUES (?, ?, ?, ?)
-                                ON CONFLICT(username) DO UPDATE SET
-                                    password_hash = excluded.password_hash,
-                                    nombre = excluded.nombre,
-                                    rol = excluded.rol
-                            """, (n_user, hash_clave(n_pass), n_nombre, n_rol))
-                            conn.commit()
-                        st.success(f"✅ Usuario '{n_user}' guardado correctamente.")
-                        st.rerun()
+                            conflicto = None
+                            if nuevo_login_u != uid_sel:
+                                conflicto = conn.execute("SELECT username FROM usuarios WHERE username = ?", (nuevo_login_u,)).fetchone()
+
+                            if conflicto:
+                                st.error(f"❌ El usuario '{nuevo_login_u}' ya está ocupado por otra persona.")
+                            else:
+                                if nueva_clave_u:
+                                    conn.execute(
+                                        "UPDATE usuarios SET username = ?, nombre = ?, password_hash = ?, rol = ? WHERE username = ?",
+                                        (nuevo_login_u, nuevo_nom_u, hash_clave(nueva_clave_u), nuevo_rol_u, uid_sel)
+                                    )
+                                else:
+                                    conn.execute(
+                                        "UPDATE usuarios SET username = ?, nombre = ?, rol = ? WHERE username = ?",
+                                        (nuevo_login_u, nuevo_nom_u, nuevo_rol_u, uid_sel)
+                                    )
+                                conn.execute(
+                                    "UPDATE presencia SET username = ?, nombre = ? WHERE username = ?",
+                                    (nuevo_login_u, nuevo_nom_u, uid_sel)
+                                )
+                                conn.commit()
+                                if st.session_state["usuario_actual"] == uid_sel:
+                                    st.session_state["usuario_actual"] = nuevo_login_u
+                                st.success("✅ Datos del usuario actualizados correctamente.")
+                                st.rerun()
+
+        with col_nuevo:
+            st.markdown("#### ➕ Agregar nuevo integrante")
+            with st.form("form_nuevo_usuario"):
+                crear_nom = st.text_input("Nombre (ej: Pedro)").strip()
+                crear_usr = st.text_input("Usuario de acceso (ej: pedro)").strip().lower()
+                crear_pwd = st.text_input("Contraseña inicial").strip()
+                crear_rol = st.selectbox("Permisos:", ["empleado", "admin"])
+                btn_crear_u = st.form_submit_button("➕ Crear Usuario", use_container_width=True)
+
+                if btn_crear_u:
+                    if crear_nom and crear_usr and crear_pwd:
+                        with sqlite3.connect(DB_PATH, timeout=15) as conn:
+                            existe = conn.execute("SELECT username FROM usuarios WHERE username = ?", (crear_usr,)).fetchone()
+                            if existe:
+                                st.error("Ese usuario ya existe. Usa el panel izquierdo para editarlo.")
+                            else:
+                                conn.execute(
+                                    "INSERT INTO usuarios (username, password_hash, nombre, rol) VALUES (?, ?, ?, ?)",
+                                    (crear_usr, hash_clave(crear_pwd), crear_nom, crear_rol)
+                                )
+                                conn.commit()
+                                st.success(f"✅ Usuario '{crear_nom}' creado.")
+                                st.rerun()
                     else:
                         st.warning("Completa nombre, usuario y contraseña.")
 
-        with c_lista:
-            st.markdown("#### 👥 Usuarios registrados")
-            with sqlite3.connect(DB_PATH, timeout=15) as conn:
-                lista_u = conn.execute("SELECT username, nombre, rol, fondo_tipo FROM usuarios ORDER BY rol, username").fetchall()
-
-            for u_id, u_nom, u_rol, u_fondo in lista_u:
-                ca, cb = st.columns([4, 1])
-                with ca:
-                    insig = "👑 Admin" if u_rol == "admin" else "👤 Empleado"
-                    st.markdown(
-                        f"<div style='background:white; color:#0f172a; padding:10px 14px; border-radius:8px; margin-bottom:6px;'>"
-                        f"<strong>{html.escape(u_nom)}</strong> (<code>{html.escape(u_id)}</code>) — {insig} | 🎨 Fondo: {html.escape(u_fondo)}</div>",
-                        unsafe_allow_html=True
-                    )
-                with cb:
-                    if u_id != datos_usr["username"]:
-                        if st.button("Eliminar", key=f"del_{u_id}", use_container_width=True):
-                            with sqlite3.connect(DB_PATH, timeout=15) as conn:
-                                conn.execute("DELETE FROM usuarios WHERE username = ?", (u_id,))
-                                conn.commit()
-                            st.rerun()
+        st.divider()
+        st.markdown("#### 👥 Lista actual de cuentas")
+        for u_id, u_nom, u_rol, u_fondo in lista_u:
+            ca, cb = st.columns([5, 1])
+            with ca:
+                insig = "👑 Administrador" if u_rol == "admin" else "👤 Empleado"
+                st.markdown(
+                    f"<div style='background:white; color:#0f172a; padding:9px 14px; border-radius:8px; margin-bottom:6px;'>"
+                    f"<strong>{html.escape(u_nom)}</strong> — Usuario: <code>{html.escape(u_id)}</code> | {insig} | 🎨 Fondo: {html.escape(u_fondo)}</div>",
+                    unsafe_allow_html=True
+                )
+            with cb:
+                if u_id != datos_usr["username"]:
+                    if st.button("🗑️ Borrar", key=f"del_{u_id}", use_container_width=True):
+                        with sqlite3.connect(DB_PATH, timeout=15) as conn:
+                            conn.execute("DELETE FROM usuarios WHERE username = ?", (u_id,))
+                            conn.commit()
+                        st.rerun()
 
     with tab_cfg:
-        col_logo_adm, col_vip_adm = st.columns(2)
-        with col_logo_adm:
-            st.markdown("#### 🏢 Logo Oficial del Buscador")
-            st.caption("Por defecto usa el archivo `logo.jpg` de GitHub, o puedes reemplazarlo aquí.")
-            archivo_logo_global = st.file_uploader("Subir otro logo (PNG o JPG)", type=["png", "jpg", "jpeg"])
-            if archivo_logo_global and st.button("💾 Aplicar Logo Subido", use_container_width=True):
-                b64_l = base64.b64encode(archivo_logo_global.read()).decode()
-                guardar_config_global("logo_empresa_b64", b64_l)
-                guardar_config_global("logo_empresa_mime", archivo_logo_global.type)
-                st.success("✅ Logo actualizado.")
-                st.rerun()
-            if obtener_config_global("logo_empresa_b64", ""):
-                if st.button("🔄 Usar el logo de GitHub", use_container_width=True):
-                    guardar_config_global("logo_empresa_b64", "")
-                    st.rerun()
-
-            st.divider()
-            st.markdown(f"#### 📧 Correos Conectados ({len(cuentas_reales)} detectados)")
+        col_c1, col_c2 = st.columns(2)
+        with col_c1:
+            st.markdown(f"#### 📧 Estado de tus Correos ({len(cuentas_reales)} activos)")
             if cuentas_reales:
-                for idx_c, c_info in enumerate(cuentas_reales, start=1):
+                for c_info in cuentas_reales:
                     st.markdown(
-                        f"<span class='badge-cuenta' style='background:{c_info['color']};'>"
-                        f"Correo {idx_c}: {html.escape(c_info['nombre'])} ({html.escape(c_info['usuario'])})</span>",
+                        f"<div style='margin-bottom:6px;'><span class='badge-cuenta' style='background:{c_info['color']};'>"
+                        f"📥 {html.escape(c_info['nombre'])} · {html.escape(c_info['usuario'])}</span> "
+                        f"<small style='color:#cbd5e1;'>({html.escape(c_info['servidor'])})</small></div>",
                         unsafe_allow_html=True
                     )
+                if st.button("🔌 Probar conexión de mis correos ahora", use_container_width=True):
+                    for c_info in cuentas_reales:
+                        with st.spinner(f"Probando {c_info['nombre']} ({c_info['usuario']})..."):
+                            ok_c, msg_c = diagnosticar_cuenta_imap(
+                                c_info["nombre"], c_info["servidor"], c_info["usuario"], c_info["clave"]
+                            )
+                        if ok_c:
+                            st.success(f"{c_info['nombre']} ({c_info['usuario']}): {msg_c}")
+                        else:
+                            st.error(f"{c_info['nombre']} ({c_info['usuario']}): {msg_c}")
             else:
-                st.info("Aún no has agregado correos en Secrets (usando datos de ejemplo). Puedes poner 2 hoy y agregar CORREO_3, CORREO_4... cuando quieras.")
+                st.info("Falta pegar tus claves reales en Streamlit → Settings → Secrets.")
 
-        with col_vip_adm:
-            st.markdown("#### ⭐ Proveedores Frecuentes (Resaltados para todos)")
-            nuevo_vip_txt = st.text_area("Escribe un correo por línea:", value=vip_guardados, height=120)
-            activar_demo_manual = st.toggle("🧪 Activar Modo Prueba (Datos de ejemplo)", value=modo_demo)
-            if st.button("💾 Guardar Ajustes Globales", use_container_width=True):
-                guardar_config_global("correos_vip", nuevo_vip_txt)
-                guardar_config_global("modo_demo", "si" if activar_demo_manual else "no")
-                st.success("✅ Ajustes guardados.")
+            st.divider()
+            st.markdown("#### 🏢 Logo Oficial")
+            arch_logo = st.file_uploader("Cambiar logo (PNG/JPG)", type=["png", "jpg", "jpeg"])
+            if arch_logo and st.button("💾 Actualizar Logo", use_container_width=True):
+                guardar_config_global("logo_empresa_b64", base64.b64encode(arch_logo.read()).decode())
+                guardar_config_global("logo_empresa_mime", arch_logo.type)
+                st.success("✅ Logo actualizado.")
+                st.rerun()
+
+        with col_c2:
+            st.markdown("#### ⭐ Proveedores Frecuentes (Destacados)")
+            nuevo_vip = st.text_area("Un correo por línea:", value=vip_guardados, height=130)
+            activar_demo_m = st.toggle("🧪 Modo Prueba (Datos simulados)", value=modo_demo)
+            if st.button("💾 Guardar Proveedores y Modo", use_container_width=True):
+                guardar_config_global("correos_vip", nuevo_vip)
+                guardar_config_global("modo_demo", "si" if activar_demo_m else "no")
+                st.success("✅ Configuración actualizada.")
                 st.rerun()
 
     st.stop()
 
 # =========================================================
-# 9. CABECERA PRINCIPAL Y BARRA BUSCADORA
+# 10. CABECERA CON TU LOGO Y BUSCADOR CENTRAL
 # =========================================================
 
 col_izq, col_centro, col_der = st.columns([1, 2.2, 1])
@@ -1023,10 +1276,10 @@ with col_centro:
             ejecutar_busqueda = st.form_submit_button("🔍 Buscar", use_container_width=True)
 
     if modo_demo:
-        st.caption("🧪 Modo Prueba activo — Prueba buscando: **RE504836** o **AT367840**")
+        st.caption("🧪 Modo Prueba activo — Busca **RE504836** o **AT367840** para probar mientras pegas las claves de tus 3 correos.")
 
 # =========================================================
-# 10. BÚSQUEDA SIMULTÁNEA EN TODOS LOS CORREOS CONFIGURADOS
+# 11. BÚSQUEDA SIMULTÁNEA EN V1, V2, VA (Y FUTUROS CORREOS)
 # =========================================================
 
 if ejecutar_busqueda and termino_input.strip():
@@ -1034,12 +1287,12 @@ if ejecutar_busqueda and termino_input.strip():
     st.session_state["ultima_ref"] = ref_limpia
     st.session_state["correo_abierto"] = None
 
-    total_buzones = 2 if modo_demo else max(1, len(cuentas_reales))
+    total_buzones = 3 if modo_demo else max(1, len(cuentas_reales))
     with st.spinner(f"Buscando '{ref_limpia}' en {total_buzones} correos simultáneamente..."):
         if modo_demo:
             encontrados = obtener_datos_prueba(ref_limpia)
         elif not cuentas_reales:
-            st.error("No hay correos configurados en Secrets todavía.")
+            st.error("Aún no has puesto las contraseñas reales de los correos en Secrets.")
             encontrados = []
         else:
             encontrados = []
@@ -1059,30 +1312,48 @@ if ejecutar_busqueda and termino_input.strip():
         registrar_actividad(datos_usr["username"], datos_usr["nombre"], f"Buscó: {ref_limpia.upper()} ({len(encontrados)} res.)")
 
 # =========================================================
-# 11. LECTOR DE CORREO INTEGRADO (SIN SALIR DE LA PÁGINA)
+# 12. LECTOR INTEGRADO DEL CORREO + BOTÓN RESPONDER
 # =========================================================
 
 correo_actual = st.session_state["correo_abierto"]
 ref_actual = st.session_state["ultima_ref"]
 
 if correo_actual is not None:
-    col_volver, col_resumen_precio = st.columns([1, 4])
-    with col_volver:
-        if st.button("⬅ Volver a los resultados", use_container_width=True):
-            st.session_state["correo_abierto"] = None
-            st.rerun()
-    with col_resumen_precio:
-        st.success(f"🔎 **Referencia:** `{ref_actual.upper()}`   |   💰 **Precio detectado:** **{correo_actual['precio']}**")
-
     nombre_rem, email_rem = parseaddr(correo_actual["remitente"])
     nombre_mostrar = nombre_rem if nombre_rem else email_rem
     inicial = (nombre_mostrar or "C")[0].upper()
+
+    col_volver, col_responder, col_resumen_precio = st.columns([1.2, 1.3, 3.5])
+    with col_volver:
+        if st.button("⬅ Volver a resultados", use_container_width=True):
+            st.session_state["correo_abierto"] = None
+            st.rerun()
+    with col_responder:
+        if st.button("↩️ Responder correo", use_container_width=True):
+            asunto_re = correo_actual["asunto"]
+            if not asunto_re.lower().startswith("re:"):
+                asunto_re = f"RE: {asunto_re}"
+            cita_inicial = (
+                f"\n\n--- Mensaje original ({correo_actual['fecha']}) ---\n"
+                f"De: {correo_actual['remitente']}\n"
+                f"Referencia consultada: {ref_actual.upper()}\n"
+            )
+            abrir_ventana_redactar(
+                destinatario_inicial=email_rem or correo_actual["remitente"],
+                asunto_inicial=asunto_re,
+                cuerpo_inicial=cita_inicial,
+                cuenta_sugerida=correo_actual["correo_destino"]
+            )
+    with col_resumen_precio:
+        st.success(f"🔎 **Referencia:** `{ref_actual.upper()}`   |   💰 **Precio:** **{correo_actual['precio']}**")
+
     etiqueta_vip_html = '<span class="badge-vip">⭐ PROVEEDOR FRECUENTE</span>' if correo_actual.get("es_vip") else ""
 
     cabecera_html = (
         f'<div class="cabecera-lector">'
         f'<div style="margin-bottom:12px;">'
-        f'<span class="badge-cuenta" style="background:{correo_actual["color_cuenta"]};">📥 Recibido en {html.escape(correo_actual["cuenta"])} ({html.escape(correo_actual["correo_destino"])})</span>'
+        f'<span class="badge-cuenta" style="background:{correo_actual["color_cuenta"]};">'
+        f'📥 {html.escape(correo_actual["cuenta"])} · {html.escape(correo_actual["correo_destino"])}</span>'
         f'{etiqueta_vip_html}'
         f'</div>'
         f'<div style="font-size:22px; font-weight:800; margin-bottom:16px; color:#0f172a;">{html.escape(correo_actual["asunto"])}</div>'
@@ -1091,7 +1362,7 @@ if correo_actual is not None:
         f'<div class="avatar-remitente">{html.escape(inicial)}</div>'
         f'<div>'
         f'<div style="font-weight:700; font-size:15px;">{html.escape(nombre_mostrar)} <span style="font-weight:400; color:#64748b;">&lt;{html.escape(email_rem)}&gt;</span></div>'
-        f'<div style="font-size:13px; color:#64748b;">Para: {html.escape(correo_actual["correo_destino"])}</div>'
+        f'<div style="font-size:13px; color:#64748b;">Recibido en: {html.escape(correo_actual["cuenta"])} ({html.escape(correo_actual["correo_destino"])})</div>'
         f'</div>'
         f'</div>'
         f'<div style="font-size:13.5px; font-weight:600; color:#475569;">📅 {html.escape(correo_actual["fecha"])}</div>'
@@ -1121,7 +1392,7 @@ if correo_actual is not None:
     components.html(html_lector, height=520, scrolling=True)
 
 # =========================================================
-# 12. LISTA DE RESULTADOS CON RESALTADO VIP Y HOVER RÁPIDO
+# 13. LISTA DE RESULTADOS CON ORIGEN CLARO Y VISTA RÁPIDA
 # =========================================================
 
 elif ref_actual:
@@ -1131,18 +1402,18 @@ elif ref_actual:
     with c_titulo:
         st.markdown(f"### Cotizaciones para `{ref_actual.upper()}` ({len(resultados)})")
     with c_filtro:
-        cuentas_disponibles = sorted(list({r["cuenta"] for r in resultados}))
-        opciones_filtro = ["Todos", "⭐ Solo Frecuentes"] + cuentas_disponibles
-        filtro = st.selectbox("Filtrar bandeja:", opciones_filtro, label_visibility="collapsed")
+        etiquetas_cuentas = sorted(list({f"{r['cuenta']} · {r['correo_destino']}" for r in resultados}))
+        opciones_filtro = ["Todos", "⭐ Solo Agconparts / Frecuentes"] + etiquetas_cuentas
+        filtro = st.selectbox("Filtrar resultados:", opciones_filtro, label_visibility="collapsed")
 
     lista_filtrada = resultados
-    if filtro == "⭐ Solo Frecuentes":
+    if filtro == "⭐ Solo Agconparts / Frecuentes":
         lista_filtrada = [r for r in resultados if r["es_vip"]]
     elif filtro != "Todos":
-        lista_filtrada = [r for r in resultados if r["cuenta"] == filtro]
+        lista_filtrada = [r for r in resultados if f"{r['cuenta']} · {r['correo_destino']}" == filtro]
 
     if not lista_filtrada:
-        st.warning("No se encontraron cotizaciones con ese criterio en los correos conectados.")
+        st.warning("No se encontraron cotizaciones con ese filtro en ninguno de los correos.")
 
     for idx, item in enumerate(lista_filtrada):
         clase_vip = "fila-vip" if item["es_vip"] else ""
@@ -1152,7 +1423,7 @@ elif ref_actual:
         rem_seguro = html.escape(item["remitente"])
         asu_seguro = html.escape(item["asunto"]) + icono_adjunto
         fec_segura = html.escape(item["fecha"])
-        cue_segura = html.escape(f"{item['cuenta']} ({item['correo_destino']})")
+        cue_segura = html.escape(f"{item['cuenta']} · {item['correo_destino']}")
         ref_segura = html.escape(ref_actual.upper())
         pre_seguro = html.escape(item["precio"])
         fra_seguro = html.escape(item["fragmento"])
