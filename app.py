@@ -249,7 +249,28 @@ if st.session_state["usuario_actual"] is None:
     st.write("")
     col_i, col_centro, col_d = st.columns([1.2, 1.6, 1.2])
     with col_centro:
-        mostrar_logo_empresa(210)
+      def mostrar_logo_empresa(ancho=250):
+    logo_b64 = obtener_config_global("logo_empresa_b64", "")
+    logo_mime = obtener_config_global("logo_empresa_mime", "image/png")
+
+    if not logo_b64:
+        for archivo in os.listdir("."):
+            nombre_min = archivo.lower()
+            if nombre_min.startswith("logo.") and nombre_min.endswith((".jpg", ".jpeg", ".png", ".webp")):
+                with open(archivo, "rb") as f:
+                    logo_b64 = base64.b64encode(f.read()).decode()
+                logo_mime = "image/png" if nombre_min.endswith(".png") else "image/jpeg"
+                break
+
+    if logo_b64:
+        st.markdown(
+            f'<div style="text-align:center; margin-bottom:14px;">'
+            f'<img src="data:{logo_mime};base64,{logo_b64}" style="max-width:{ancho}px; width:100%; height:auto; border-radius:10px;">'
+            f'</div>',
+            unsafe_allow_html=True
+        )
+    else:
+        st.markdown("<h1 style='text-align:center; margin-bottom:6px;'>📩 Buscador de Cotizaciones</h1>", unsafe_allow_html=True)
         st.markdown("<h3 style='text-align:center;'>🔐 Acceso al Sistema</h3>", unsafe_allow_html=True)
 
         with st.form("form_login"):
