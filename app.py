@@ -97,7 +97,6 @@ def init_db():
             )
         """)
 
-        # Sincronizar Administrador principal desde Secrets (o crear admin de prueba inicial)
         admin_usr = str(leer_secreto("ADMIN_USER", "admin")).strip().lower()
         admin_pwd = str(leer_secreto("ADMIN_PASS", "admin123")).strip()
         admin_nom = str(leer_secreto("ADMIN_NOMBRE", "Administrador Principal")).strip()
@@ -114,7 +113,6 @@ def init_db():
                 (admin_usr, hash_clave(admin_pwd), admin_nom)
             )
 
-        # Sincronizar empleados fijos definidos en Secrets (si existen)
         empleados_secrets = leer_secreto("EMPLEADOS", None)
         if empleados_secrets and hasattr(empleados_secrets, "items"):
             for usr_emp, pwd_emp in empleados_secrets.items():
@@ -129,7 +127,6 @@ def init_db():
                         (u_limpio, hash_clave(p_limpio), u_limpio.capitalize())
                     )
         elif leer_secreto("ADMIN_USER", None) is None:
-            # Si aún no hay Secrets configurados, crear 1 vendedor de ejemplo para probar
             c.execute("SELECT username FROM usuarios WHERE username = 'vendedor1'")
             if not c.fetchone():
                 c.execute(
@@ -196,11 +193,10 @@ def obtener_datos_usuario(username):
 init_db()
 
 # =========================================================
-# 3. DETECCIÓN AUTOMÁTICA DE N CORREOS (2 HOY, MÁS A FUTURO)
+# 3. DETECCIÓN AUTOMÁTICA DE CORREOS Y LOGO (JPG / PNG)
 # =========================================================
 
 def obtener_cuentas_configuradas():
-    """Detecta automáticamente CORREO_1, CORREO_2, CORREO_3... hasta cuantos agregues en el futuro."""
     cuentas = []
     for idx in range(1, 25):
         usr = leer_secreto(f"CORREO_{idx}_USER", "")
@@ -218,18 +214,39 @@ def obtener_cuentas_configuradas():
             })
     return cuentas
 
-def mostrar_logo_empresa(ancho=230):
+def mostrar_logo_empresa(ancho=250):
     logo_b64 = obtener_config_global("logo_empresa_b64", "")
     logo_mime = obtener_config_global("logo_empresa_mime", "image/png")
+
+    if not logo_b64:
+        carpeta_app = os.path.dirname(os.path.abspath(__file__))
+        try:
+            archivos = os.listdir(carpeta_app)
+        except Exception:
+            archivos = os.listdir(".")
+
+        for archivo in archivos:
+            nombre_min = archivo.lower()
+            if nombre_min.startswith("logo") and nombre_min.endswith((".jpg", ".jpeg", ".png", ".webp")):
+                ruta_completa = os.path.join(carpeta_app, archivo)
+                if os.path.isfile(ruta_completa):
+                    with open(ruta_completa, "rb") as f:
+                        logo_b64 = base64.b64encode(f.read()).decode()
+                    if nombre_min.endswith(".png"):
+                        logo_mime = "image/png"
+                    elif nombre_min.endswith(".webp"):
+                        logo_mime = "image/webp"
+                    else:
+                        logo_mime = "image/jpeg"
+                    break
+
     if logo_b64:
         st.markdown(
-            f'<div style="text-align:center; margin-bottom:10px;"><img src="data:{logo_mime};base64,{logo_b64}" width="{ancho}"></div>',
+            f'<div style="text-align:center; margin-bottom:14px;">'
+            f'<img src="data:{logo_mime};base64,{logo_b64}" style="max-width:{ancho}px; width:100%; height:auto; border-radius:10px;">'
+            f'</div>',
             unsafe_allow_html=True
         )
-    elif os.path.exists("logo.png"):
-        c1, c2, c3 = st.columns([1, 2, 1])
-        with c2:
-            st.image("logo.png", width=ancho)
     else:
         st.markdown("<h1 style='text-align:center; margin-bottom:6px;'>📩 Buscador de Cotizaciones</h1>", unsafe_allow_html=True)
 
@@ -249,28 +266,7 @@ if st.session_state["usuario_actual"] is None:
     st.write("")
     col_i, col_centro, col_d = st.columns([1.2, 1.6, 1.2])
     with col_centro:
-      def mostrar_logo_empresa(ancho=250):
-    logo_b64 = obtener_config_global("logo_empresa_b64", "")
-    logo_mime = obtener_config_global("logo_empresa_mime", "image/png")
-
-    if not logo_b64:
-        for archivo in os.listdir("."):
-            nombre_min = archivo.lower()
-            if nombre_min.startswith("logo.") and nombre_min.endswith((".jpg", ".jpeg", ".png", ".webp")):
-                with open(archivo, "rb") as f:
-                    logo_b64 = base64.b64encode(f.read()).decode()
-                logo_mime = "image/png" if nombre_min.endswith(".png") else "image/jpeg"
-                break
-
-    if logo_b64:
-        st.markdown(
-            f'<div style="text-align:center; margin-bottom:14px;">'
-            f'<img src="data:{logo_mime};base64,{logo_b64}" style="max-width:{ancho}px; width:100%; height:auto; border-radius:10px;">'
-            f'</div>',
-            unsafe_allow_html=True
-        )
-    else:
-        st.markdown("<h1 style='text-align:center; margin-bottom:6px;'>📩 Buscador de Cotizaciones</h1>", unsafe_allow_html=True)
+        mostrar_logo_empresa(230)
         st.markdown("<h3 style='text-align:center;'>🔐 Acceso al Sistema</h3>", unsafe_allow_html=True)
 
         with st.form("form_login"):
@@ -309,7 +305,6 @@ if not datos_usr:
     st.session_state["usuario_actual"] = None
     st.rerun()
 
-# Latido automático para saber que sigue en la página
 registrar_actividad(datos_usr["username"], datos_usr["nombre"])
 
 fondo_tipo = datos_usr["fondo_tipo"]
@@ -972,14 +967,18 @@ if es_admin and st.session_state["vista_admin"]:
         col_logo_adm, col_vip_adm = st.columns(2)
         with col_logo_adm:
             st.markdown("#### 🏢 Logo Oficial del Buscador")
-            st.caption("El logo que subas aquí lo verán todos tus empleados y en la pantalla de inicio.")
-            archivo_logo_global = st.file_uploader("Subir nuevo logo (PNG o JPG)", type=["png", "jpg", "jpeg"])
-            if archivo_logo_global and st.button("💾 Aplicar Logo Oficial", use_container_width=True):
+            st.caption("Por defecto usa el archivo `logo.jpg` de GitHub, o puedes reemplazarlo aquí.")
+            archivo_logo_global = st.file_uploader("Subir otro logo (PNG o JPG)", type=["png", "jpg", "jpeg"])
+            if archivo_logo_global and st.button("💾 Aplicar Logo Subido", use_container_width=True):
                 b64_l = base64.b64encode(archivo_logo_global.read()).decode()
                 guardar_config_global("logo_empresa_b64", b64_l)
                 guardar_config_global("logo_empresa_mime", archivo_logo_global.type)
-                st.success("✅ Logo actualizado para toda la empresa.")
+                st.success("✅ Logo actualizado.")
                 st.rerun()
+            if obtener_config_global("logo_empresa_b64", ""):
+                if st.button("🔄 Usar el logo de GitHub", use_container_width=True):
+                    guardar_config_global("logo_empresa_b64", "")
+                    st.rerun()
 
             st.divider()
             st.markdown(f"#### 📧 Correos Conectados ({len(cuentas_reales)} detectados)")
@@ -1011,7 +1010,7 @@ if es_admin and st.session_state["vista_admin"]:
 
 col_izq, col_centro, col_der = st.columns([1, 2.2, 1])
 with col_centro:
-    mostrar_logo_empresa(230)
+    mostrar_logo_empresa(250)
     with st.form("barra_buscadora"):
         c_input, c_boton = st.columns([4, 1])
         with c_input:
@@ -1056,7 +1055,6 @@ if ejecutar_busqueda and termino_input.strip():
         encontrados.sort(key=lambda x: (x["es_vip"], x["timestamp"]), reverse=True)
         st.session_state["resultados"] = encontrados
 
-        # Guardar registro para el Administrador
         registrar_busqueda_db(datos_usr["username"], datos_usr["nombre"], ref_limpia.upper(), len(encontrados))
         registrar_actividad(datos_usr["username"], datos_usr["nombre"], f"Buscó: {ref_limpia.upper()} ({len(encontrados)} res.)")
 
