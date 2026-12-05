@@ -129,19 +129,25 @@ def init_db():
             )
         """)
 
-        # Cargar usuarios iniciales de Global Parts SAS una sola vez para permitir edición libre en Admin
-        ya_migrado = c.execute("SELECT valor FROM config_global WHERE clave = 'instalacion_globalparts_v2'").fetchone()
-
+        # Leer usuario administrador ignorando ejemplos viejos si quedaron en Secrets
         admin_usr = str(leer_secreto("ADMIN_USER", "juan")).strip().lower()
         admin_pwd = str(leer_secreto("ADMIN_PASS", "Juan2005")).strip()
         admin_nom = str(leer_secreto("ADMIN_NOMBRE", "Juan")).strip()
 
-        if not ya_migrado:
-            # Limpiar usuarios temporales de prueba anteriores
-            c.execute("DELETE FROM usuarios WHERE username IN ('admin', 'vendedor1')")
-            c.execute("DELETE FROM presencia WHERE username IN ('admin', 'vendedor1')")
+        if admin_usr in ("", "tu_usuario_jefe", "admin"):
+            admin_usr = "juan"
+            admin_pwd = "Juan2005"
+            admin_nom = "Juan"
 
-            # Crear Administrador (Juan)
+        # Borrar siempre usuarios viejos de plantillas anteriores
+        c.execute("DELETE FROM usuarios WHERE username IN ('admin', 'vendedor1', 'tu_usuario_jefe')")
+        c.execute("DELETE FROM presencia WHERE username IN ('admin', 'vendedor1', 'tu_usuario_jefe')")
+
+        # Sincronizar Administrador si es la primera carga v3 o si cambió en Secrets
+        firma_actual = hash_clave(f"{admin_usr}:{admin_pwd}")
+        firma_guardada = c.execute("SELECT valor FROM config_global WHERE clave = 'firma_admin_v3'").fetchone()
+
+        if not firma_guardada or firma_guardada[0] != firma_actual:
             c.execute("""
                 INSERT INTO usuarios (username, password_hash, nombre, rol)
                 VALUES (?, ?, ?, 'admin')
@@ -150,8 +156,15 @@ def init_db():
                     nombre = excluded.nombre,
                     rol = 'admin'
             """, (admin_usr, hash_clave(admin_pwd), admin_nom))
+            c.execute("""
+                INSERT INTO config_global (clave, valor) VALUES ('firma_admin_v3', ?)
+                ON CONFLICT(clave) DO UPDATE SET valor = excluded.valor
+            """, (firma_actual,))
 
-            # Empleados base (desde Secrets o preconfigurados)
+        # Cargar empleados base de Global Parts SAS una sola vez para respetar ediciones en Admin
+        ya_migrado_v3 = c.execute("SELECT valor FROM config_global WHERE clave = 'instalacion_globalparts_v3'").fetchone()
+        if not ya_migrado_v3:
+            c.execute("DELETE FROM usuarios WHERE username = 'carlos'")
             empleados_base = {
                 "david": ("David", "Global48"),
                 "daniela": ("Daniela", "Global48"),
@@ -163,30 +176,27 @@ def init_db():
             if empleados_secrets and hasattr(empleados_secrets, "items"):
                 for u_k, p_v in empleados_secrets.items():
                     u_clean = str(u_k).strip().lower()
-                    empleados_base[u_clean] = (str(u_k).strip().capitalize(), str(p_v).strip())
+                    if u_clean != "carlos":
+                        empleados_base[u_clean] = (str(u_k).strip().capitalize(), str(p_v).strip())
 
             for u_login, (u_nombre, u_clave) in empleados_base.items():
                 c.execute("""
-                    INSERT OR IGNORE INTO usuarios (username, password_hash, nombre, rol)
+                    INSERT INTO usuarios (username, password_hash, nombre, rol)
                     VALUES (?, ?, ?, 'empleado')
+                    ON CONFLICT(username) DO UPDATE SET
+                        password_hash = excluded.password_hash,
+                        nombre = excluded.nombre
                 """, (u_login, hash_clave(u_clave), u_nombre))
 
-            # Configurar proveedores frecuentes de Agconparts por defecto
             vip_cfg = str(leer_secreto("CORREOS_VIP", VIP_POR_DEFECTO)).strip()
+            if "empresa.com" in vip_cfg:
+                vip_cfg = VIP_POR_DEFECTO
             c.execute("""
                 INSERT INTO config_global (clave, valor) VALUES ('correos_vip', ?)
                 ON CONFLICT(clave) DO UPDATE SET valor = excluded.valor
             """, (vip_cfg,))
 
-            c.execute("INSERT INTO config_global (clave, valor) VALUES ('instalacion_globalparts_v2', 'si')")
-        else:
-            # Asegurar que siempre exista al menos el administrador principal
-            existe_admin = c.execute("SELECT username FROM usuarios WHERE rol = 'admin'").fetchone()
-            if not existe_admin:
-                c.execute(
-                    "INSERT OR REPLACE INTO usuarios (username, password_hash, nombre, rol) VALUES (?, ?, ?, 'admin')",
-                    (admin_usr, hash_clave(admin_pwd), admin_nom)
-                )
+            c.execute("INSERT INTO config_global (clave, valor) VALUES ('instalacion_globalparts_v3', 'si')")
 
         conn.commit()
 
@@ -251,7 +261,7 @@ def obtener_cuentas_configuradas():
     for idx in range(1, 25):
         usr = str(leer_secreto(f"CORREO_{idx}_USER", "")).strip().rstrip(".")
         pwd = str(leer_secreto(f"CORREO_{idx}_PASS", "")).strip()
-        if usr and pwd and not pwd.startswith("PEGA_AQUI"):
+        if usr and pwd and not pwd.startswith("PEGA_AQUI") and not pwd.startswith("xxxx") and not pwd.startswith("yyyy"):
             nombre = str(leer_secreto(f"CORREO_{idx}_NOMBRE", f"C{idx}")).strip()
             servidor = str(leer_secreto(f"CORREO_{idx}_IMAP", "imap.gmail.com")).strip()
             smtp_srv = str(leer_secreto(f"CORREO_{idx}_SMTP", "")).strip()
@@ -301,8 +311,6 @@ def enviar_correo_smtp(cuenta_cfg, destinatarios_str, asunto, mensaje_texto, arc
 
     host_smtp = deducir_servidor_smtp(cuenta_cfg)
     errores = []
-
-    # Si es Office365 priorizar puerto 587 STARTTLS, en los demás probar 465 SSL y luego 587
     orden_puertos = [587, 465] if "office365" in host_smtp.lower() else [465, 587]
 
     for puerto in orden_puertos:
@@ -326,7 +334,6 @@ def enviar_correo_smtp(cuenta_cfg, destinatarios_str, asunto, mensaje_texto, arc
     return False, " | ".join(errores)
 
 def diagnosticar_cuenta_imap(nombre, servidor_actual, usuario, clave):
-    """Prueba la conexión de lectura y sugiere servidor si es dominio corporativo."""
     if not usuario or not clave or clave.startswith("PEGA_AQUI"):
         return False, "Falta escribir la contraseña real en Secrets."
 
@@ -571,7 +578,7 @@ lista_vip = [c.strip().lower() for c in vip_guardados.splitlines() if c.strip()]
 @st.dialog("✉️ Enviar Correo Electrónico", width="large")
 def abrir_ventana_redactar(destinatario_inicial="", asunto_inicial="", cuerpo_inicial="", cuenta_sugerida=""):
     if not cuentas_reales:
-        st.warning("⚠️ Aún estás en Modo Prueba. Cuando pegues las claves reales de V1, V2 y VA en Secrets podrás enviar correos reales desde aquí.")
+        st.warning("⚠️ Aún estás en Modo Prueba. Cuando pegues las claves reales de V1 y V2 en Secrets podrás enviar correos reales desde aquí.")
         opciones_origen = [
             "V1 · Ventas@gpesas.com (Modo Prueba)",
             "V2 · ventas3@gpesas.com (Modo Prueba)",
@@ -1234,7 +1241,7 @@ if es_admin and st.session_state["vista_admin"]:
                         else:
                             st.error(f"{c_info['nombre']} ({c_info['usuario']}): {msg_c}")
             else:
-                st.info("Falta pegar tus claves reales en Streamlit → Settings → Secrets.")
+                st.info("Falta pegar tus claves reales de V1 y V2 en Streamlit → Settings → Secrets.")
 
             st.divider()
             st.markdown("#### 🏢 Logo Oficial")
@@ -1276,7 +1283,7 @@ with col_centro:
             ejecutar_busqueda = st.form_submit_button("🔍 Buscar", use_container_width=True)
 
     if modo_demo:
-        st.caption("🧪 Modo Prueba activo — Busca **RE504836** o **AT367840** para probar mientras pegas las claves de tus 3 correos.")
+        st.caption("🧪 Modo Prueba activo — Busca **RE504836** o **AT367840** para probar mientras pegas las claves de V1 y V2.")
 
 # =========================================================
 # 11. BÚSQUEDA SIMULTÁNEA EN V1, V2, VA (Y FUTUROS CORREOS)
@@ -1287,7 +1294,7 @@ if ejecutar_busqueda and termino_input.strip():
     st.session_state["ultima_ref"] = ref_limpia
     st.session_state["correo_abierto"] = None
 
-    total_buzones = 3 if modo_demo else max(1, len(cuentas_reales))
+    total_buzones = 2 if modo_demo else max(1, len(cuentas_reales))
     with st.spinner(f"Buscando '{ref_limpia}' en {total_buzones} correos simultáneamente..."):
         if modo_demo:
             encontrados = obtener_datos_prueba(ref_limpia)
