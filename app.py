@@ -32,6 +32,7 @@ PALETA_CORREOS = ["#2563eb", "#059669", "#7c3aed", "#ea580c", "#db2777", "#0891b
 VIP_POR_DEFECTO = "sales1@agconparts.com\nsales2@agconparts.com\nsales4@agconparts.com"
 ICONO_ADMIN = "\U0001f9d1\u200d\U0001f4bb"
 ICONO_USER = "\U0001f464"
+MESES_ES = ["ENE", "FEB", "MAR", "ABR", "MAY", "JUN", "JUL", "AGO", "SEP", "OCT", "NOV", "DIC"]
 
 for k_ses, v_def in [
     ("usuario_actual", None),
@@ -78,6 +79,38 @@ def hash_clave(clave):
 
 def hora_actual_texto():
     return datetime.now(ZONA_COLOMBIA).strftime("%d/%m/%Y %I:%M:%S %p")
+
+
+def formatear_fecha_destacada(ts, fecha_respaldo=""):
+    if not ts:
+        return fecha_respaldo or "Sin fecha", "", "fecha-media"
+    try:
+        dt_msg = datetime.fromtimestamp(float(ts), ZONA_COLOMBIA)
+        ahora = datetime.now(ZONA_COLOMBIA)
+        dias = (ahora.date() - dt_msg.date()).days
+        fecha_txt = f"{dt_msg.day:02d} {MESES_ES[dt_msg.month - 1]} {dt_msg.year}"
+        hora_txt = dt_msg.strftime("%I:%M %p")
+
+        if dias <= 0:
+            etiqueta = "HOY"
+            clase = "fecha-reciente"
+        elif dias == 1:
+            etiqueta = "AYER"
+            clase = "fecha-reciente"
+        elif dias <= 30:
+            etiqueta = f"HACE {dias} DIAS"
+            clase = "fecha-reciente"
+        elif dias <= 180:
+            meses = max(1, dias // 30)
+            etiqueta = f"HACE {meses} MES" if meses == 1 else f"HACE {meses} MESES"
+            clase = "fecha-media"
+        else:
+            etiqueta = f"A\u00d1O {dt_msg.year}"
+            clase = "fecha-antigua"
+
+        return f"{fecha_txt} · {hora_txt}", etiqueta, clase
+    except Exception:
+        return fecha_respaldo or "Sin fecha", "", "fecha-media"
 
 
 def obtener_url_base_app():
@@ -240,7 +273,6 @@ def init_db():
                     (u_login, hash_clave(u_clave), u_nombre, u_clave),
                 )
 
-            # Limpiar correos que hayan quedado grabados por pruebas fallidas sin completar cambio
             usrs_con_cambio = {
                 r[0].lower() for r in c.execute("SELECT DISTINCT username FROM historial_claves").fetchall() if r[0]
             }
@@ -330,10 +362,6 @@ def obtener_datos_usuario(username):
 init_db()
 
 
-# =========================================================
-# PUENTE HTTPS DE GOOGLE APPS SCRIPT (SIN BLOQUEO DE PUERTOS)
-# =========================================================
-
 def llamar_puente_google(url_puente, payload, timeout=25):
     url_limpia = (url_puente or "").strip()
     if not url_limpia.startswith("https://script.google.com/macros/s/"):
@@ -348,11 +376,14 @@ def llamar_puente_google(url_puente, payload, timeout=25):
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             texto = resp.read().decode("utf-8", errors="replace").strip()
         if texto.startswith("<"):
-            return False, {"error": "En Google Script falta elegir 'Quien tiene acceso: Cualquier persona' al implementar."}
+            return False, {"error": "En Google Script falta elegir 'Quien tiene acceso: Cualquier persona' en Nueva implementacion."}
         r_json = json.loads(texto)
         return bool(r_json.get("ok")), r_json
     except Exception as e:
-        return False, {"error": str(e)}
+        err_str = str(e)
+        if "403" in err_str:
+            err_str += " -> En Google Script entra a Implementar -> Nueva implementacion y en 'Quien tiene acceso' elige 'Cualquier persona'."
+        return False, {"error": err_str}
 
 
 def host_existe_en_dns(host):
@@ -460,7 +491,6 @@ def enviar_correo_unificado(cuenta_cfg, destinatarios_str, asunto, mensaje_texto
                 "b64": base64.b64encode(arch.getvalue()).decode("utf-8"),
             })
 
-    # 1. Priorizar Puente HTTPS de Google (nunca bloqueado por Streamlit Cloud)
     puente_usar = ""
     if cuenta_cfg and cuenta_cfg.get("puente_url"):
         puente_usar = cuenta_cfg["puente_url"]
@@ -486,7 +516,6 @@ def enviar_correo_unificado(cuenta_cfg, destinatarios_str, asunto, mensaje_texto
             return True, "Correo enviado correctamente via Puente Google."
         return False, f"Error en Puente Google: {resp_p.get('error', 'Desconocido')}"
 
-    # 2. Respaldo SMTP tradicional (si se ejecuta fuera de Streamlit Cloud)
     if not cuenta_cfg or not cuenta_cfg.get("clave"):
         return False, "Falta pegar el Enlace Puente de Google en Panel Admin -> Correos y Empresa."
 
@@ -528,10 +557,7 @@ def enviar_correo_unificado(cuenta_cfg, destinatarios_str, asunto, mensaje_texto
         except Exception:
             continue
 
-    return (
-        False,
-        "Streamlit gratuito bloquea los puertos 465/587. Activa el Puente de Google en Panel Admin -> Correos y Empresa para enviar sin bloqueos.",
-    )
+    return False, "Activa el Puente de Google en Panel Admin -> Correos y Empresa para enviar sin bloqueos."
 
 
 def diagnosticar_cuenta(cuenta_cfg):
@@ -549,17 +575,10 @@ def diagnosticar_cuenta(cuenta_cfg):
         m = conectar_imap_seguro(cuenta_cfg["servidor"], timeout=10)
         m.login(cuenta_cfg["usuario"], cuenta_cfg["clave"])
         m.logout()
-        return True, f"Lectura IMAP conectada ({cuenta_cfg['servidor']}). Para enviar correos agrega tambien el Puente Google."
+        return True, f"Lectura IMAP conectada ({cuenta_cfg['servidor']})."
     except Exception as e:
-        return (
-            False,
-            f"Google ({cuenta_cfg['servidor']}) rechazo la clave normal ({e}). Solucion facil: pega el Enlace Puente de Google abajo y no necesitaras claves de 16 letras.",
-        )
+        return False, f"Google rechazo la clave normal ({e}). Pega el Enlace Puente de Google arriba."
 
-
-# =========================================================
-# CAMBIO DE CONTRASENA EN 2 PASOS + REGLA DE PRIMER CORREO
-# =========================================================
 
 def elegir_cuenta_sistema(cuentas):
     if not cuentas:
@@ -569,9 +588,6 @@ def elegir_cuenta_sistema(cuentas):
             return c
     for c in cuentas:
         if c.get("puente_url"):
-            return c
-    for c in cuentas:
-        if c["usuario"].lower() == CORREO_AVISO_ADMIN.lower():
             return c
     return cuentas[0]
 
@@ -603,13 +619,9 @@ def solicitar_codigo_cambio_clave(username_in, correo_ingresado, cuentas):
     nom_real = info_u["nombre"]
     cor_guardado = info_u["correo"]
 
-    # Si ya hizo su primer cambio antes, exigir exactamente el mismo correo
     if cor_guardado and cor_in != cor_guardado:
         pista = enmascarar_correo(cor_guardado)
-        return (
-            False,
-            f"Ese correo no coincide con el que dejaste asignado en tu primer cambio ({pista}). Debes ingresar exactamente el mismo correo.",
-        )
+        return False, f"Ese correo no coincide con el que dejaste asignado en tu primer cambio ({pista}). Debes usar el mismo correo."
 
     destino_final = cor_guardado if cor_guardado else cor_in
     cuenta_envio = elegir_cuenta_sistema(cuentas)
@@ -636,7 +648,6 @@ def solicitar_codigo_cambio_clave(username_in, correo_ingresado, cuentas):
         if enlace
         else ""
     )
-
     nota_fijacion = (
         f"<p style='color:#b45309; background:#fef3c7; padding:10px; border-radius:6px; font-size:13px;'>"
         f"<strong>Aviso:</strong> Al confirmar este primer cambio, el correo <strong>{html.escape(destino_final)}</strong> "
@@ -709,7 +720,6 @@ def aplicar_cambio_clave_verificado(nueva_clave, cuentas, token_url="", username
         cor_previo = (fila_u[1] or "").strip().lower() if fila_u else ""
         cor_fijo = cor_previo if cor_previo else cor_dest.strip().lower()
 
-        # Actualizar clave, casilla visible de Admin y fijar permanentemente el correo del primer cambio
         conn.execute(
             "UPDATE usuarios SET password_hash = ?, clave_visible = ?, correo_usuario = ? WHERE username = ?",
             (hash_clave(nueva_limpia), nueva_limpia, cor_fijo, u_real),
@@ -781,7 +791,6 @@ def mostrar_logo_empresa(ancho=250):
 
 cuentas_reales = obtener_cuentas_configuradas()
 
-# PANTALLA SI EL USUARIO ENTRA DESDE EL BOTON DEL CORREO (?reset_token=...)
 token_desde_correo = st.query_params.get("reset_token", "")
 if token_desde_correo:
     st.markdown(
@@ -810,7 +819,6 @@ if token_desde_correo:
     st.stop()
 
 
-# VENTANA PASO A PASO (PRIMERO PASO 1, LUEGO APARECE PASO 2)
 @st.dialog("🔑 Restablecer Contrasena")
 def abrir_dialogo_cambio_clave(usuario_fijo=""):
     paso_actual = st.session_state.get("reset_paso", 1)
@@ -821,9 +829,7 @@ def abrir_dialogo_cambio_clave(usuario_fijo=""):
 
         if info_fijo and info_fijo["correo"]:
             pista_c = enmascarar_correo(info_fijo["correo"])
-            st.info(
-                f"🔒 **Correo vinculado activo:** Debes ingresar el mismo correo que registraste en tu primer cambio ({pista_c})."
-            )
+            st.info(f"🔒 **Correo vinculado activo:** Debes ingresar el mismo correo que registraste en tu primer cambio ({pista_c}).")
         else:
             st.warning(
                 "⚠️ **Advertencia de primer cambio:** Si es la primera vez que restableces tu contrasena, puedes escribir **cualquier correo electronico** al que tengas acceso ahora mismo. **Ten presente:** al confirmar el cambio, ese correo quedara asignado permanentemente a tu usuario y tendras que ingresar **ese mismo correo** para cambiar tu clave en el futuro."
@@ -885,7 +891,6 @@ def abrir_dialogo_cambio_clave(usuario_fijo=""):
             st.rerun()
 
 
-# PANTALLA DE INICIO DE SESION
 if st.session_state["usuario_actual"] is None:
     st.markdown(
         "<style>.stApp { background: linear-gradient(135deg, #0f172a 0%, #1e293b 100%); } h1, h2, h3, p, label { color: #f8fafc !important; }</style>",
@@ -919,7 +924,6 @@ if st.session_state["usuario_actual"] is None:
     st.stop()
 
 
-# PERFIL DEL USUARIO LOGUEADO Y FONDO INDIVIDUAL
 datos_usr = obtener_datos_usuario(st.session_state["usuario_actual"])
 if not datos_usr:
     st.session_state["usuario_actual"] = None
@@ -958,12 +962,17 @@ h1, h2, h3 {{ color: {color_txt} !important; }}
 .fila-correo {{ background: rgba(255,255,255,0.96); color: #1e293b; border-radius: 12px; padding: 14px 18px; margin-bottom: 10px; border-left: 6px solid #94a3b8; box-shadow: 0 4px 14px rgba(0,0,0,0.12); transition: all 0.2s ease; }}
 .fila-correo:hover {{ transform: translateY(-2px); box-shadow: 0 8px 24px rgba(0,0,0,0.24); }}
 .fila-vip {{ background: linear-gradient(90deg, #fffbeb 0%, #ffffff 100%); border: 2px solid #f59e0b; border-left: 8px solid #f59e0b; }}
-.badge-cuenta {{ display: inline-block; padding: 3px 11px; border-radius: 999px; color: #fff; font-size: 12px; font-weight: 700; margin-right: 8px; }}
-.badge-vip {{ display: inline-block; background: #fef3c7; color: #b45309; border: 1px solid #f59e0b; padding: 2px 9px; border-radius: 999px; font-size: 12px; font-weight: 800; margin-right: 8px; }}
-.fecha-derecha {{ float: right; font-size: 13px; font-weight: 600; color: #475569; }}
+.badge-cuenta {{ display: inline-block; padding: 4px 11px; border-radius: 999px; color: #fff; font-size: 12px; font-weight: 700; margin-right: 6px; }}
+.badge-vip {{ display: inline-block; background: #fef3c7; color: #b45309; border: 1px solid #f59e0b; padding: 3px 9px; border-radius: 999px; font-size: 12px; font-weight: 800; margin-right: 8px; }}
+.caja-fecha {{ float: right; display: inline-flex; align-items: center; gap: 8px; padding: 5px 13px; border-radius: 9px; font-size: 14.5px; font-weight: 800; box-shadow: 0 2px 6px rgba(0,0,0,0.07); }}
+.fecha-reciente {{ background: #dcfce7; color: #14532d; border: 2px solid #22c55e; }}
+.fecha-media {{ background: #dbeafe; color: #1e3a8a; border: 2px solid #3b82f6; }}
+.fecha-antigua {{ background: #ffedd5; color: #9a3412; border: 2px solid #f97316; }}
+.tag-antiguedad {{ background: rgba(15,23,42,0.12); padding: 2px 7px; border-radius: 6px; font-size: 11px; font-weight: 900; letter-spacing: 0.4px; }}
 .preview-hover {{ max-height: 0; opacity: 0; overflow: hidden; transition: all 0.22s ease-in-out; background: #0f172a; color: #f8fafc; border-radius: 8px; padding: 0 14px; }}
-.fila-correo:hover .preview-hover {{ max-height: 170px; opacity: 1; padding: 11px 14px; margin-top: 10px; }}
+.fila-correo:hover .preview-hover {{ max-height: 185px; opacity: 1; padding: 11px 14px; margin-top: 10px; }}
 .precio-destacado {{ color: #4ade80; font-size: 18px; font-weight: 800; }}
+.fecha-preview {{ color: #fde047; font-weight: 800; }}
 .cabecera-lector {{ background: #fff; color: #0f172a; border-radius: 14px 14px 0 0; padding: 22px 26px 16px 26px; border-bottom: 1px solid #e2e8f0; box-shadow: 0 6px 20px rgba(0,0,0,0.15); }}
 .avatar-remitente {{ width: 44px; height: 44px; border-radius: 50%; background: #2563eb; color: #fff; display: inline-flex; align-items: center; justify-content: center; font-weight: 800; font-size: 19px; margin-right: 14px; }}
 .casilla-clave {{ background: #f1f5f9; border: 1px solid #94a3b8; color: #0f172a; padding: 3px 10px; border-radius: 6px; font-family: monospace; font-weight: 700; }}
@@ -1025,7 +1034,6 @@ def abrir_ventana_redactar(dest_ini="", asunto_ini="", cuerpo_ini="", cuenta_sug
                     st.error(f"No se pudo enviar: {det}")
 
 
-# FUNCIONES DE LECTURA Y EXTRACCION DE PRECIOS
 def decodificar_texto(texto):
     if not texto:
         return ""
@@ -1153,10 +1161,67 @@ def preparar_lector_html(cuerpo_html, cuerpo_txt, referencia):
     </style></head><body>{str(soup)}</body></html>"""
 
 
+def depurar_y_unificar_resultados(lista_cruda, cuentas_cfg):
+    correos_propios = {
+        "ventas@gpesas.com",
+        "ventas3@gpesas.com",
+        "ventasglobalpartssas@gmail.com",
+    }
+    for c in cuentas_cfg:
+        if c.get("usuario"):
+            correos_propios.add(c["usuario"].strip().lower())
+
+    unificados = []
+    for it in lista_cruda:
+        _, em_rem = parseaddr(it.get("remitente", ""))
+        em_rem_low = (em_rem or it.get("remitente", "")).strip().lower()
+        it["es_propio"] = bool(em_rem_low in correos_propios or em_rem_low.endswith("@gpesas.com"))
+
+        asu_limpio = re.sub(r"^(re|rv|fwd|fw):\s*", "", it.get("asunto", "").strip(), flags=re.IGNORECASE).lower()
+        ts_actual = float(it.get("timestamp", 0) or 0)
+        badge_actual = {
+            "cuenta": it["cuenta"],
+            "correo": it["correo_destino"],
+            "color": it["color_cuenta"],
+        }
+
+        fusionado = False
+        for ex in unificados:
+            _, em_ex = parseaddr(ex.get("remitente", ""))
+            em_ex_low = (em_ex or ex.get("remitente", "")).strip().lower()
+            asu_ex = re.sub(r"^(re|rv|fwd|fw):\s*", "", ex.get("asunto", "").strip(), flags=re.IGNORECASE).lower()
+            ts_ex = float(ex.get("timestamp", 0) or 0)
+
+            if (
+                em_rem_low == em_ex_low
+                and asu_limpio == asu_ex
+                and it["es_propio"] == ex["es_propio"]
+                and abs(ts_actual - ts_ex) <= 180
+            ):
+                ya_esta = any(
+                    b["cuenta"] == badge_actual["cuenta"] and b["correo"].lower() == badge_actual["correo"].lower()
+                    for b in ex["cuentas_badges"]
+                )
+                if not ya_esta:
+                    ex["cuentas_badges"].append(badge_actual)
+                if not ex.get("adjuntos_meta") and it.get("adjuntos_meta"):
+                    ex["adjuntos_meta"] = it["adjuntos_meta"]
+                    ex["msg_id_puente"] = it.get("msg_id_puente", "")
+                    ex["puente_url"] = it.get("puente_url", "")
+                fusionado = True
+                break
+
+        if not fusionado:
+            copia = it.copy()
+            copia["cuentas_badges"] = [badge_actual]
+            unificados.append(copia)
+
+    return unificados
+
+
 def buscar_en_cuenta(cuenta_cfg, termino, limite=25):
     encontrados = []
 
-    # 1. Buscar por Puente HTTPS de Google si esta configurado (no requiere clave de 16 letras)
     if cuenta_cfg.get("puente_url"):
         ok_p, datos_p = llamar_puente_google(
             cuenta_cfg["puente_url"], {"accion": "buscar", "termino": termino, "limite": limite}, timeout=25
@@ -1188,11 +1253,10 @@ def buscar_en_cuenta(cuenta_cfg, termino, limite=25):
                     "fragmento": frag,
                 })
             return encontrados
-        st.warning(f"Error en Puente de {cuenta_cfg['nombre']}: {datos_p.get('error', '')}")
+        st.warning(f"Aviso en {cuenta_cfg['nombre']} ({cuenta_cfg['usuario']}): {datos_p.get('error', '')}")
         if not cuenta_cfg.get("clave"):
             return encontrados
 
-    # 2. Respaldo por IMAP
     if not cuenta_cfg.get("clave"):
         return encontrados
 
@@ -1255,11 +1319,12 @@ def buscar_en_cuenta(cuenta_cfg, termino, limite=25):
             })
         mail.logout()
     except Exception as e:
-        st.warning(f"No conecto {cuenta_cfg['nombre']} ({cuenta_cfg['usuario']}): Configura el Puente de Google en Panel Admin. ({e})")
+        st.warning(f"No conecto {cuenta_cfg['nombre']} ({cuenta_cfg['usuario']}): {e}")
     return encontrados
 
 
 def obtener_datos_prueba(termino):
+    ahora_ts = datetime.now(ZONA_COLOMBIA).timestamp()
     ejemplos = [
         {
             "cuenta": "V1",
@@ -1267,8 +1332,8 @@ def obtener_datos_prueba(termino):
             "correo_destino": "Ventas@gpesas.com",
             "remitente": "Agconparts Sales 1 <sales1@agconparts.com>",
             "asunto": "Quote #4892 - Parts Inquiry Global Parts SAS",
-            "fecha": "04/12/2026 09:15 AM",
-            "timestamp": 1796393700,
+            "fecha": "07/12/2026 09:15 AM",
+            "timestamp": ahora_ts - 3600,
             "cuerpo_html": "<p>Best pricing:</p><table><tr><th>Part</th><th>Description</th><th>Price</th></tr><tr><td>RE504836</td><td>Oil Filter</td><td>USD 28.50</td></tr><tr><td>AT367840</td><td>Hydraulic Pump</td><td>USD 540.00</td></tr></table>",
             "cuerpo_txt": "",
             "adjuntos": [],
@@ -1280,9 +1345,9 @@ def obtener_datos_prueba(termino):
             "correo_destino": "ventas3@gpesas.com",
             "remitente": "Agconparts Sales 2 <sales2@agconparts.com>",
             "asunto": "RE: Solicitud cotizacion urgente",
-            "fecha": "03/12/2026 04:40 PM",
-            "timestamp": 1796334000,
-            "cuerpo_html": "<p>Oferta actualizada: RE504836 en USD 26.90 entrega inmediata.</p>",
+            "fecha": "16/07/2024 11:15 AM",
+            "timestamp": 1721146500,
+            "cuerpo_html": "<p>Oferta anterior: RE504836 en USD 26.90 entrega inmediata.</p>",
             "cuerpo_txt": "",
             "adjuntos": [],
             "adjuntos_meta": [],
@@ -1299,7 +1364,6 @@ def obtener_datos_prueba(termino):
     return res
 
 
-# BARRA SUPERIOR CON RUEDITA DISCRETA
 es_admin = datos_usr["rol"] == "admin"
 icono_u = ICONO_ADMIN if es_admin else ICONO_USER
 
@@ -1369,7 +1433,6 @@ with c_rueda:
 modo_demo_cfg = obtener_config_global("modo_demo", "auto")
 modo_demo = (len(cuentas_reales) == 0) if modo_demo_cfg == "auto" else (modo_demo_cfg == "si")
 
-# PANEL DE ADMINISTRADOR
 if es_admin and st.session_state["vista_admin"]:
     st.markdown(f"## {ICONO_ADMIN} Panel Administrador — Global Parts SAS")
     t_vivo, t_hist, t_env, t_usrs, t_claves, t_cfg = st.tabs([
@@ -1409,14 +1472,14 @@ if es_admin and st.session_state["vista_admin"]:
         opc_emp = ["Todos"] + sorted(list({f"{r[1]} ({r[2]})" for r in filas_h}))
         f_emp = st.selectbox("Filtrar por usuario:", opc_emp)
         datos_h = [
-            {"Fecha y Hora": fh, "Nombre": nom, "Usuario": usr, "Referencia": ref, "Resultados": cant}
+            {"Fecha y Hora": fh, "Nombre": nom, "Usuario": usr, "Referencia": ref, "Cotizaciones": cant}
             for fh, nom, usr, ref, cant in filas_h
             if f_emp == "Todos" or f_emp == f"{nom} ({usr})"
         ]
         cd1, cd2 = st.columns([2, 1])
         with cd1:
             buf = io.StringIO()
-            wr = csv.DictWriter(buf, fieldnames=["Fecha y Hora", "Nombre", "Usuario", "Referencia", "Resultados"])
+            wr = csv.DictWriter(buf, fieldnames=["Fecha y Hora", "Nombre", "Usuario", "Referencia", "Cotizaciones"])
             wr.writeheader()
             wr.writerows(datos_h)
             st.download_button("📥 Descargar Excel (CSV)", data=buf.getvalue().encode("utf-8-sig"), file_name="busquedas_globalparts.csv", mime="text/csv", use_container_width=True)
@@ -1451,7 +1514,7 @@ if es_admin and st.session_state["vista_admin"]:
             with st.form("form_ed_u"):
                 n_nom = st.text_input("Nombre visible:", value=nom_s).strip()
                 n_log = st.text_input("Usuario acceso:", value=uid_s).strip().lower()
-                n_cor = st.text_input("Correo vinculado (vacio = permitir elegir en su primer cambio):", value=cor_s).strip().lower()
+                n_cor = st.text_input("Correo vinculado (vacio = libre en su primer cambio):", value=cor_s).strip().lower()
                 n_pwd = st.text_input("Contrasena actual:", value=clv_s).strip()
                 n_rol = st.selectbox("Rol:", ["empleado", "admin"], index=0 if rol_s == "empleado" else 1)
                 if st.form_submit_button("💾 Guardar Cambios", use_container_width=True):
@@ -1476,7 +1539,7 @@ if es_admin and st.session_state["vista_admin"]:
             with st.form("form_nu_u"):
                 c_nom = st.text_input("Nombre:").strip()
                 c_usr = st.text_input("Usuario:").strip().lower()
-                c_cor = st.text_input("Correo (opcional, o dejar vacio para primer cambio):").strip().lower()
+                c_cor = st.text_input("Correo (opcional):").strip().lower()
                 c_pwd = st.text_input("Contrasena inicial:").strip()
                 c_rol = st.selectbox("Permisos:", ["empleado", "admin"])
                 if st.form_submit_button("➕ Crear Usuario", use_container_width=True):
@@ -1543,7 +1606,7 @@ if es_admin and st.session_state["vista_admin"]:
         cc1, cc2 = st.columns(2)
         with cc1:
             st.markdown(f"#### 📧 Estado y Puente de tus Correos ({len(cuentas_reales)} activos)")
-            st.caption("Pega el enlace Puente de Google (/exec) para conectar sin bloqueo de puertos ni claves de 16 letras:")
+            st.caption("En Google Script recuerda elegir 'Quien tiene acceso: Cualquier persona' al crear Nueva implementacion:")
 
             with st.form("form_puentes_google"):
                 p1_val = obtener_config_global("puente_correo_1", str(leer_secreto("CORREO_1_PUENTE", "") or ""))
@@ -1598,7 +1661,6 @@ if es_admin and st.session_state["vista_admin"]:
     st.stop()
 
 
-# BUSCADOR CENTRAL
 _, col_centro, _ = st.columns([1, 2.2, 1])
 with col_centro:
     mostrar_logo_empresa(250)
@@ -1606,7 +1668,7 @@ with col_centro:
         ci, cb = st.columns([4, 1])
         with ci:
             termino_input = st.text_input(
-                "Referencia", placeholder="Escribe la referencia a buscar (ej: RE504836) y presiona Enter...", label_visibility="collapsed"
+                "Referencia", placeholder="Escribe la referencia a buscar (ej: H205455) y presiona Enter...", label_visibility="collapsed"
             )
         with cb:
             ejecutar_busqueda = st.form_submit_button("🔍 Buscar", use_container_width=True)
@@ -1621,31 +1683,32 @@ if ejecutar_busqueda and termino_input.strip():
     n_buz = 2 if modo_demo else max(1, len(cuentas_reales))
     with st.spinner(f"Buscando '{ref_limpia}' en {n_buz} correos..."):
         if modo_demo:
-            encontrados = obtener_datos_prueba(ref_limpia)
+            crudos = obtener_datos_prueba(ref_limpia)
         elif not cuentas_reales:
             st.error("No hay correos activos.")
-            encontrados = []
+            crudos = []
         else:
-            encontrados = []
+            crudos = []
             with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, len(cuentas_reales))) as pool:
                 tareas = [pool.submit(buscar_en_cuenta, cfg, ref_limpia) for cfg in cuentas_reales]
                 for t in concurrent.futures.as_completed(tareas):
-                    encontrados.extend(t.result())
+                    crudos.extend(t.result())
 
+        encontrados = depurar_y_unificar_resultados(crudos, cuentas_reales)
         for it in encontrados:
             it["es_vip"] = any(vip in it["remitente"].lower() for vip in lista_vip)
         encontrados.sort(key=lambda x: (x["es_vip"], x["timestamp"]), reverse=True)
         st.session_state["resultados"] = encontrados
-        registrar_busqueda_db(datos_usr["username"], datos_usr["nombre"], ref_limpia.upper(), len(encontrados))
-        registrar_actividad(datos_usr["username"], datos_usr["nombre"], f"Busco: {ref_limpia.upper()} ({len(encontrados)} res.)")
+
+        cant_cotizaciones = sum(1 for r in encontrados if not r.get("es_propio", False))
+        registrar_busqueda_db(datos_usr["username"], datos_usr["nombre"], ref_limpia.upper(), cant_cotizaciones)
+        registrar_actividad(datos_usr["username"], datos_usr["nombre"], f"Busco: {ref_limpia.upper()} ({cant_cotizaciones} cot.)")
 
 
-# LECTOR INTEGRADO DEL CORREO
 correo_actual = st.session_state["correo_abierto"]
 ref_actual = st.session_state["ultima_ref"]
 
 if correo_actual is not None:
-    # Si viene de Puente Google y tiene adjuntos sin descargar aun, traerlos al abrir
     if correo_actual.get("adjuntos_meta") and not correo_actual.get("adjuntos") and correo_actual.get("puente_url"):
         ok_a, dat_a = llamar_puente_google(
             correo_actual["puente_url"], {"accion": "descargar_adjuntos", "msg_id": correo_actual.get("msg_id_puente", "")}
@@ -1659,6 +1722,7 @@ if correo_actual is not None:
     nom_rem, em_rem = parseaddr(correo_actual["remitente"])
     nom_mostrar = nom_rem if nom_rem else em_rem
     inicial = (nom_mostrar or "C")[0].upper()
+    fec_txt_ab, tag_ant_ab, cls_fec_ab = formatear_fecha_destacada(correo_actual.get("timestamp", 0), correo_actual.get("fecha", ""))
 
     c_vol, c_resp, c_pre = st.columns([1.2, 1.3, 3.5])
     with c_vol:
@@ -1671,18 +1735,28 @@ if correo_actual is not None:
             cita = f"\n\n--- Mensaje original ({correo_actual['fecha']}) ---\nDe: {correo_actual['remitente']}\nReferencia: {ref_actual.upper()}\n"
             abrir_ventana_redactar(em_rem or correo_actual["remitente"], asu_re, cita, correo_actual["correo_destino"])
     with c_pre:
-        st.success(f"Referencia: `{ref_actual.upper()}`  |  Precio: **{correo_actual['precio']}**")
+        st.success(f"Referencia: `{ref_actual.upper()}`  |  Precio: **{correo_actual['precio']}**  |  Fecha: **{fec_txt_ab}**")
 
+    badges_ab = correo_actual.get("cuentas_badges") or [
+        {"cuenta": correo_actual["cuenta"], "correo": correo_actual["correo_destino"], "color": correo_actual["color_cuenta"]}
+    ]
+    html_badges_ab = "".join(
+        f'<span class="badge-cuenta" style="background:{b["color"]};">📥 {html.escape(b["cuenta"])} · {html.escape(b["correo"])}</span>'
+        for b in badges_ab
+    )
     et_vip = '<span class="badge-vip">⭐ PROVEEDOR FRECUENTE</span>' if correo_actual.get("es_vip") else ""
+    span_ant_ab = f'<span class="tag-antiguedad">{html.escape(tag_ant_ab)}</span>' if tag_ant_ab else ""
+
     st.markdown(
         f'<div class="cabecera-lector">'
-        f'<div style="margin-bottom:12px;"><span class="badge-cuenta" style="background:{correo_actual["color_cuenta"]};">📥 {html.escape(correo_actual["cuenta"])} · {html.escape(correo_actual["correo_destino"])}</span>{et_vip}</div>'
+        f'<div style="margin-bottom:14px; overflow:hidden;">{html_badges_ab}{et_vip}'
+        f'<span class="caja-fecha {cls_fec_ab}">📅 {html.escape(fec_txt_ab)} {span_ant_ab}</span></div>'
         f'<div style="font-size:22px; font-weight:800; margin-bottom:16px; color:#0f172a;">{html.escape(correo_actual["asunto"])}</div>'
         f'<div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap;">'
         f'<div style="display:flex; align-items:center;"><div class="avatar-remitente">{html.escape(inicial)}</div>'
         f'<div><div style="font-weight:700; font-size:15px;">{html.escape(nom_mostrar)} <span style="font-weight:400; color:#64748b;">&lt;{html.escape(em_rem)}&gt;</span></div>'
         f'<div style="font-size:13px; color:#64748b;">Recibido en: {html.escape(correo_actual["cuenta"])} ({html.escape(correo_actual["correo_destino"])})</div></div></div>'
-        f'<div style="font-size:13.5px; font-weight:600; color:#475569;">📅 {html.escape(correo_actual["fecha"])}</div></div></div>',
+        f"</div></div>",
         unsafe_allow_html=True,
     )
 
@@ -1695,37 +1769,77 @@ if correo_actual is not None:
     components.html(preparar_lector_html(correo_actual["cuerpo_html"], correo_actual["cuerpo_txt"], ref_actual), height=520, scrolling=True)
 
 elif ref_actual:
-    resultados = st.session_state["resultados"]
-    ct, cf = st.columns([3, 2])
-    with ct:
-        st.markdown(f"### Cotizaciones para `{ref_actual.upper()}` ({len(resultados)})")
-    with cf:
-        etiq_c = sorted(list({f"{r['cuenta']} · {r['correo_destino']}" for r in resultados}))
-        filtro = st.selectbox("Filtrar:", ["Todos", "⭐ Solo Frecuentes"] + etiq_c, label_visibility="collapsed")
+    todos_res = st.session_state["resultados"]
+    recibidos = [r for r in todos_res if not r.get("es_propio", False)]
+    enviados_propios = [r for r in todos_res if r.get("es_propio", False)]
 
-    lista_f = resultados
-    if filtro == "⭐ Solo Frecuentes":
-        lista_f = [r for r in resultados if r["es_vip"]]
-    elif filtro != "Todos":
-        lista_f = [r for r in resultados if f"{r['cuenta']} · {r['correo_destino']}" == filtro]
+    etiquetas_buzones = sorted(
+        list(
+            {
+                f"{b['cuenta']} · {b['correo']}"
+                for r in recibidos
+                for b in (r.get("cuentas_badges") or [{"cuenta": r["cuenta"], "correo": r["correo_destino"], "color": r["color_cuenta"]}])
+            }
+        )
+    )
+    opciones_f = ["📥 Cotizaciones recibidas", "⭐ Solo Proveedores Frecuentes"] + etiquetas_buzones
+    if enviados_propios:
+        opciones_f.append(f"📤 Solicitudes enviadas por nosotros ({len(enviados_propios)})")
+
+    ct, cf = st.columns([3, 2.2])
+    with cf:
+        filtro = st.selectbox("Filtrar:", opciones_f, label_visibility="collapsed")
+
+    if filtro == "📥 Cotizaciones recibidas":
+        lista_f = recibidos
+    elif filtro == "⭐ Solo Proveedores Frecuentes":
+        lista_f = [r for r in recibidos if r.get("es_vip")]
+    elif filtro.startswith("📤 Solicitudes enviadas"):
+        lista_f = enviados_propios
+    else:
+        lista_f = [
+            r
+            for r in recibidos
+            if any(
+                f"{b['cuenta']} · {b['correo']}" == filtro
+                for b in (r.get("cuentas_badges") or [{"cuenta": r["cuenta"], "correo": r["correo_destino"], "color": r["color_cuenta"]}])
+            )
+        ]
+
+    with ct:
+        titulo_sec = "Solicitudes enviadas" if filtro.startswith("📤") else "Cotizaciones"
+        st.markdown(f"### {titulo_sec} para `{ref_actual.upper()}` ({len(lista_f)})")
 
     if not lista_f:
-        st.warning("No se encontraron cotizaciones en los correos conectados.")
+        st.warning("No se encontraron cotizaciones recibidas para esa referencia.")
 
     for idx, item in enumerate(lista_f):
-        cl_vip = "fila-vip" if item["es_vip"] else ""
-        in_vip = '<span class="badge-vip">⭐ PROVEEDOR FRECUENTE</span>' if item["es_vip"] else ""
+        cl_vip = "fila-vip" if item.get("es_vip") else ""
+        in_vip = '<span class="badge-vip">⭐ PROVEEDOR FRECUENTE</span>' if item.get("es_vip") else ""
         tiene_adj = bool(item.get("adjuntos") or item.get("adjuntos_meta"))
         ic_adj = " 📎" if tiene_adj else ""
-        cue_s = html.escape(f"{item['cuenta']} · {item['correo_destino']}")
+
+        badges_item = item.get("cuentas_badges") or [
+            {"cuenta": item["cuenta"], "correo": item["correo_destino"], "color": item["color_cuenta"]}
+        ]
+        html_badges = "".join(
+            f'<span class="badge-cuenta" style="background:{b["color"]};">📥 {html.escape(b["cuenta"])} · {html.escape(b["correo"])}</span>'
+            for b in badges_item
+        )
+
+        fec_txt, tag_ant, cls_fec = formatear_fecha_destacada(item.get("timestamp", 0), item.get("fecha", ""))
+        span_ant = f'<span class="tag-antiguedad">{html.escape(tag_ant)}</span>' if tag_ant else ""
 
         tarjeta = (
             f'<div class="fila-correo {cl_vip}">'
-            f'<div><span class="badge-cuenta" style="background:{item["color_cuenta"]};">📥 {cue_s}</span>{in_vip}<span class="fecha-derecha">📅 {html.escape(item["fecha"])}</span></div>'
-            f'<div style="margin-top:8px; font-size:15.5px;"><strong>{html.escape(item["remitente"])}</strong> — {html.escape(item["asunto"])}{ic_adj}</div>'
-            f'<div style="font-size:12px; color:#64748b; margin-top:4px;">🖱️ Pasa el cursor encima para ver referencia y precio</div>'
+            f'<div style="overflow:hidden; padding-bottom:4px;">{html_badges}{in_vip}'
+            f'<span class="caja-fecha {cls_fec}">📅 {html.escape(fec_txt)} {span_ant}</span></div>'
+            f'<div style="margin-top:6px; font-size:15.5px;"><strong>{html.escape(item["remitente"])}</strong> — {html.escape(item["asunto"])}{ic_adj}</div>'
+            f'<div style="font-size:12px; color:#64748b; margin-top:4px;">🖱️ Pasa el cursor encima para ver referencia, fecha y precio</div>'
             f'<div class="preview-hover">'
-            f'<div>🔎 <strong>Referencia:</strong> {html.escape(ref_actual.upper())} &nbsp;|&nbsp; 💰 <strong>Precio:</strong> <span class="precio-destacado">{html.escape(item["precio"])}</span></div>'
+            f'<div>🔎 <strong>Referencia:</strong> {html.escape(ref_actual.upper())} &nbsp;|&nbsp; '
+            f'💰 <strong>Precio:</strong> <span class="precio-destacado">{html.escape(item["precio"])}</span> &nbsp;|&nbsp; '
+            f'📅 <strong>Cotizado:</strong> <span class="fecha-preview">{html.escape(fec_txt)}</span></div>'
             f'<div style="font-size:13px; color:#cbd5e1; margin-top:5px;">📄 <em>"{html.escape(item["fragmento"])}"</em></div>'
             f"</div></div>"
         )
